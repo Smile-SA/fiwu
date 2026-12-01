@@ -1,36 +1,52 @@
 #!/bin/bash
-# Fiwu differential benchmark: nginx + iperf3 on the host, load from a client netns,
-# baseline (Fiwu stopped) vs active (Fiwu running).
-# Env: BENCH_CONCURRENCY (default 50), BENCH_SKIP_QUEUE_CHECK=1, OS_TAG
+# Fiwu differential benchmark: what does running Fiwu cost outgoing traffic?
+#
+# nginx + iperf3 run in a "server" network namespace; wrk and the iperf3 client run on the
+# host, so their outgoing packets pass through Fiwu's OUTPUT hook. Each test runs twice:
+# baseline (Fiwu stopped) and active (Fiwu running from ./src, i.e. this checkout).
+#
+#   new connections/s  wrk, one request per connection  -> cost of identifying + deciding per connection
+#   bulk Mbps          iperf3, one long transfer        -> cost per packet after the first
+#
+# Env: BENCHMARK_RATE   cap wrk at N req/s (0 = uncapped, default)
+#      WRK_TIME         seconds per wrk run (default 5)
+#      FIWU_EBPF=0|1    passed to Fiwu and verified, only when set (branches with eBPF)
+#      BENCH_LABEL      result-name suffix;  OS_TAG  result-name prefix (CI)
+#      BENCH_SKIP_QUEUE_CHECK=1  don't fail when fewer packets were queued than expected
 set -e
+export LC_ALL=C   # "." decimals for printf/awk/sort regardless of the machine's locale
 
 [[ $EUID -eq 0 ]] || { echo "Error: must be run as root (sudo)." >&2; exit 1; }
 for tool in iperf3 awk jq wrk nginx; do
     command -v "$tool" >/dev/null || { echo "Error: '$tool' is not installed." >&2; exit 1; }
 done
 
-BENCHMARK_RATE=${BENCHMARK_RATE:-10000}; WRK_CONNECTIONS=50; WRK_TIME=5; IPERF_TIME=5; IPERF_RUNS=3
-SERVER_IP=10.200.0.1; CLIENT_IP=10.200.0.2
-NS_NAME=bench_client; VETH_MAIN=veth_main; VETH_CLIENT=veth_client
+BENCHMARK_RATE=${BENCHMARK_RATE:-0}; WRK_CONNECTIONS=50; WRK_TIME=${WRK_TIME:-5}; IPERF_TIME=5; IPERF_RUNS=3
+SERVER_IP=10.200.0.2; HOST_IP=10.200.0.1
+NS_NAME=bench_server; VETH_HOST=veth_bhost; VETH_SERVER=veth_bsrv
 HTTP_PORT=8080; IPERF_PORT=5201
 QUEUE_FILE=/proc/net/netfilter/nfnetlink_queue
 CONFIG_PATH=/etc/fiwu/config.json
 NGINX_CONF=/etc/nginx/fiwu_bench.conf; DOCROOT=/var/www/fiwu_bench
 NETD_UNMANAGED=/run/systemd/network/00-fiwu-bench.network
-BACKUP=$(mktemp); HAD_CONFIG=0; HTTP_PID=""; IPERF_PID=""
+BACKUP=$(mktemp); HAD_CONFIG=0; HTTP_PID=""; IPERF_PID=""; FIWU_PID=""
 
 sysctl -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535" >/dev/null 2>&1 || true
 ulimit -n 65535 2>/dev/null || true
 
 ns() { ip netns exec "$NS_NAME" "$@"; }
 
+# Stops any Fiwu (service or ours) and removes only Fiwu's NFQUEUE rules, whatever form the
+# branch installs them in. Other host firewall rules are left alone.
 stop_fiwu() {
-    if [ -d /run/systemd/system ] && systemctl is-active --quiet fiwu.service 2>/dev/null; then
-        systemctl stop fiwu.service
-    fi
+    [ -n "$FIWU_PID" ] && kill "$FIWU_PID" 2>/dev/null || true
+    systemctl stop fiwu.service 2>/dev/null || true
+    pkill -f "fiwu\.fiwu" 2>/dev/null || true
     pkill -x fiwu 2>/dev/null || true
-    iptables -F 2>/dev/null || true
-    iptables -t mangle -F 2>/dev/null || true
+    for _ in $(seq 20); do pgrep -f "fiwu\.fiwu" >/dev/null || pgrep -x fiwu >/dev/null || break; sleep 0.25; done
+    iptables -S OUTPUT | grep -E -- '-j NFQUEUE --queue-num 1( |$)' | sed 's/^-A /-D /' | while read -r rule; do
+        eval "iptables $rule" 2>/dev/null || true
+    done
 }
 
 cleanup() {
@@ -38,18 +54,18 @@ cleanup() {
     kill $HTTP_PID $IPERF_PID 2>/dev/null || true
     stop_fiwu
     ip netns delete "$NS_NAME" 2>/dev/null || true
-    ip link delete "$VETH_MAIN" 2>/dev/null || true
+    ip link delete "$VETH_HOST" 2>/dev/null || true
     [ -f "$NETD_UNMANAGED" ] && rm -f "$NETD_UNMANAGED" && { networkctl reload 2>/dev/null || true; }
     if [ "$HAD_CONFIG" = 1 ]; then mv "$BACKUP" "$CONFIG_PATH"; else rm -f "$CONFIG_PATH" "$BACKUP"; fi
 }
 trap cleanup EXIT
 
-# Shown only when the namespace can't reach the server, to identify the broken layer.
+# Shown only when the host can't reach the server, to identify the broken layer.
 probe() {
     set +e
     { echo "--- NETWORK PROBE ---"
-      ip -4 addr show dev "$VETH_MAIN" | grep -q "$SERVER_IP" || echo "host address $SERVER_IP MISSING on $VETH_MAIN"
-      ip -br addr show dev "$VETH_MAIN"; ns ip -br addr; ss -ltn "sport = :$HTTP_PORT"
+      ip -4 addr show dev "$VETH_HOST" | grep -q "$HOST_IP" || echo "host address $HOST_IP MISSING on $VETH_HOST"
+      ip -br addr show dev "$VETH_HOST"; ns ip -br addr; ns ss -ltn "sport = :$HTTP_PORT"
       iptables -S INPUT | head -5; nft list ruleset | head -30
     } >&2 2>&1
 }
@@ -60,33 +76,35 @@ probe() {
 # Debian, so mark ours unmanaged BEFORE creating them (only if those services run).
 if systemctl is-active --quiet systemd-networkd 2>/dev/null; then
     mkdir -p /run/systemd/network
-    printf '[Match]\nName=%s %s\n\n[Link]\nUnmanaged=yes\n' "$VETH_MAIN" "$VETH_CLIENT" > "$NETD_UNMANAGED"
+    printf '[Match]\nName=%s %s\n\n[Link]\nUnmanaged=yes\n' "$VETH_HOST" "$VETH_SERVER" > "$NETD_UNMANAGED"
     networkctl reload 2>/dev/null || true
 fi
 
-echo "Configuring network namespaces..."
+echo "Configuring network namespace..."
 ip netns add "$NS_NAME"
-ip link add "$VETH_MAIN" type veth peer name "$VETH_CLIENT"
+ip link add "$VETH_HOST" type veth peer name "$VETH_SERVER"
 if command -v nmcli >/dev/null && systemctl is-active --quiet NetworkManager 2>/dev/null; then
-    nmcli device set "$VETH_MAIN" managed no 2>/dev/null || true
+    nmcli device set "$VETH_HOST" managed no 2>/dev/null || true
 fi
-ip link set "$VETH_CLIENT" netns "$NS_NAME"
-ip addr add "$SERVER_IP/24" dev "$VETH_MAIN"
-ip link set "$VETH_MAIN" up
-ns ip addr add "$CLIENT_IP/24" dev "$VETH_CLIENT"
-ns ip link set "$VETH_CLIENT" up
+ip link set "$VETH_SERVER" netns "$NS_NAME"
+ip addr add "$HOST_IP/24" dev "$VETH_HOST"
+ip link set "$VETH_HOST" up
+ns ip addr add "$SERVER_IP/24" dev "$VETH_SERVER"
+ns ip link set "$VETH_SERVER" up
 ns ip link set lo up
 
+# gui=dev: no popups, unknown apps follow "default". The clients are allowed explicitly so
+# the measured path is a normal rule match.
 mkdir -p /etc/fiwu
 cat > "$CONFIG_PATH" <<EOF
-{ "default": "allow", "iperf3": { "global": "allowed" }, "nginx": { "global": "allowed" } }
+{ "gui": "dev", "default": "allow", "wrk": { "global": "allowed" }, "iperf3": { "global": "allowed" } }
 EOF
 
 systemctl stop nginx iperf3 2>/dev/null || true
 pkill -x nginx 2>/dev/null || true
 pkill -x iperf3 2>/dev/null || true
 
-echo "Configuring Nginx backend on $SERVER_IP..."
+echo "Configuring nginx on $SERVER_IP..."
 mkdir -p "$DOCROOT" /var/log/nginx
 echo "OK" > "$DOCROOT/index.html"
 chmod -R 755 "$DOCROOT"
@@ -103,9 +121,9 @@ http {
 EOF
 nginx -t -c "$NGINX_CONF" || { echo "Nginx config test failed!" >&2; exit 1; }
 
-nginx -c "$NGINX_CONF" -g "daemon off;" >/dev/null 2>&1 &
+ns nginx -c "$NGINX_CONF" -g "daemon off;" >/dev/null 2>&1 &
 HTTP_PID=$!
-iperf3 -s -B 0.0.0.0 -p "$IPERF_PORT" >/tmp/iperf_bench.log 2>&1 &
+ns iperf3 -s -B 0.0.0.0 -p "$IPERF_PORT" >/tmp/iperf_bench.log 2>&1 &
 IPERF_PID=$!
 sleep 2
 
@@ -114,28 +132,23 @@ for spec in "nginx $HTTP_PID /var/log/nginx/fiwu_bench_error.log" "iperf3 $IPERF
     kill -0 "$pid" 2>/dev/null || { echo "Error: $name crashed on startup:" >&2; cat "$log" >&2; exit 1; }
 done
 
-echo "Verifying namespace can reach nginx..."
+echo "Verifying the host can reach nginx..."
 for _ in $(seq 1 10); do
-    ns bash -c "exec 3<>/dev/tcp/$SERVER_IP/$HTTP_PORT" 2>/dev/null && reachable=1 && break
+    bash -c "exec 3<>/dev/tcp/$SERVER_IP/$HTTP_PORT" 2>/dev/null && reachable=1 && break
     sleep 0.5
 done
-[ "$reachable" = 1 ] || { echo "Error: namespace cannot reach $SERVER_IP:$HTTP_PORT" >&2; probe; exit 1; }
+[ "$reachable" = 1 ] || { echo "Error: host cannot reach $SERVER_IP:$HTTP_PORT" >&2; probe; exit 1; }
 
-# Prints "<req/sec> <avg latency ms>"
-measure_churn() {
-    cat << EOF > /tmp/rate_limit.lua
-function delay()
-    return ($WRK_CONNECTIONS * 1000) / $BENCHMARK_RATE
-end
-EOF
-
-    ns wrk -t"$(nproc)" -c"$WRK_CONNECTIONS" -d"${WRK_TIME}"s -s /tmp/rate_limit.lua -H "Connection: close" \
+# Prints requests/s. Every request is a new connection ("Connection: close").
+measure_conn_rate() {
+    local lua=()
+    if [ "$BENCHMARK_RATE" -gt 0 ]; then   # wrk takes whole ms only: effective caps are 50000/N req/s
+        printf 'function delay()\n    return math.floor(%s * 1000 / %s)\nend\n' "$WRK_CONNECTIONS" "$BENCHMARK_RATE" > /tmp/rate_limit.lua
+        lua=(-s /tmp/rate_limit.lua)
+    fi
+    wrk -t"$(nproc)" -c"$WRK_CONNECTIONS" -d"${WRK_TIME}"s "${lua[@]}" -H "Connection: close" \
         "http://$SERVER_IP:$HTTP_PORT/index.html" > /tmp/wrk.log 2>&1 || true
-    awk '/Requests\/sec:/ {r=$2}
-         /Latency/ && !seen {v=$2; n=v; gsub(/[a-zA-Z]+/, "", n)
-                             if (v ~ /us$/) n/=1000; else if (v !~ /ms$/ && v ~ /s$/) n*=1000
-                             l=n+0; seen=1}
-         END {if (!r) exit 1; printf "%s %.3f", r, l}' /tmp/wrk.log \
+    awk '/Requests\/sec:/ {r=$2} END {if (!r) exit 1; print r}' /tmp/wrk.log \
         || { echo "Error: wrk produced no results:" >&2; cat /tmp/wrk.log >&2; return 1; }
 }
 
@@ -143,73 +156,106 @@ EOF
 measure_throughput() {
     local vals=() out val
     for _ in $(seq "$IPERF_RUNS"); do
-        out=$(ns iperf3 -c "$SERVER_IP" -p "$IPERF_PORT" -t "$IPERF_TIME" -O 1 -J 2>&1) || true
+        out=$(iperf3 -c "$SERVER_IP" -p "$IPERF_PORT" -t "$IPERF_TIME" -O 1 -J 2>&1) || true
         val=$(jq -e '.end.sum_received.bits_per_second / 1000000' <<<"$out" 2>/dev/null) \
             || { echo "Error: iperf3 failed: $(jq -r '.error // empty' <<<"$out" 2>/dev/null)" >&2; return 1; }
         vals+=("$val"); sleep 1
     done
-    printf '%s\n' "${vals[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END {printf "%.3f", a[int((NR+1)/2)]}'
+    printf '%s\n' "${vals[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END {printf "%.1f", a[int((NR+1)/2)]}'
 }
 
+wrk_errors() { grep -E 'Socket errors|Non-2xx' /tmp/wrk.log | sed 's/^ *//' | paste -sd' ' -; }
 queue_counter() { awk '{s+=$8} END {print s+0}' "$QUEUE_FILE" 2>/dev/null || echo 0; }
-mbps() { awk "BEGIN {printf \"%.0f\", $1}"; }
+queue_drops() { awk '{s+=$6+$7} END {print s+0}' "$QUEUE_FILE" 2>/dev/null || echo 0; }
+calc() { awk "BEGIN {printf \"$1\", $2}"; }
+# loss_pct <fiwu> <baseline>: % of baseline performance lost with Fiwu (negative = noise, no measurable cost)
+loss_pct() { awk "BEGIN {if ($2 > 0) printf \"%.1f\", 100 - ($1 / $2) * 100; else print 0}"; }
 
-echo "--- PHASE A: Baseline (Fiwu STOPPED) ---"
+echo "--- WARMUP ---"
 stop_fiwu
-CHURN=$(measure_churn)
-read -r RPS_BASE LATENCY_BASE <<< "$CHURN"
-echo "Baseline RPS:      $RPS_BASE Req/sec (Latency: $LATENCY_BASE ms)"
-THROUGHPUT_BASE=$(measure_throughput)
-echo "Baseline Throughput: $(mbps "$THROUGHPUT_BASE") Mbps"
+measure_conn_rate >/dev/null
+measure_throughput >/dev/null
 
-echo "--- PHASE B: Active (Fiwu RUNNING) ---"
+echo "--- PHASE A: baseline (Fiwu stopped) ---"
 stop_fiwu
-fiwu -g dev >/tmp/fiwu_run.log 2>&1 &
-for _ in $(seq 1 20); do   # wait up to 10s for the daemon to attach NFQUEUE
-    grep -q . "$QUEUE_FILE" 2>/dev/null && break
+CONN_BASE=$(measure_conn_rate)
+[ -z "$(wrk_errors)" ] || echo "WARNING: baseline wrk errors: $(wrk_errors)" >&2
+BULK_BASE=$(measure_throughput)
+echo "new connections/s: $CONN_BASE   bulk: $BULK_BASE Mbps"
+
+echo "--- PHASE B: active (Fiwu running from ./src) ---"
+stop_fiwu
+env PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" ${FIWU_EBPF:+FIWU_EBPF=$FIWU_EBPF} \
+    python3 -m fiwu.fiwu >/tmp/fiwu_run.log 2>&1 &
+FIWU_PID=$!
+fiwu_attached() { grep -q . "$QUEUE_FILE" 2>/dev/null && iptables -S OUTPUT | grep -q NFQUEUE; }
+for _ in $(seq 1 20); do   # wait up to 10s for the daemon to bind NFQUEUE and install its rules
+    fiwu_attached && break
     sleep 0.5
 done
-# Replace Fiwu's fail-open rule with one that forces server replies through the queue
-iptables -D OUTPUT -p tcp -j NFQUEUE --queue-num 1 --queue-bypass 2>/dev/null || true
-echo "Forcing veth_main traffic into Fiwu's NFQUEUE..."
-iptables -I OUTPUT -p tcp --sport "$HTTP_PORT" -j NFQUEUE --queue-num 1
-Q_BEFORE=$(queue_counter)
+fiwu_attached || { echo "Error: Fiwu did not attach NFQUEUE:" >&2; head -n 40 /tmp/fiwu_run.log >&2; exit 1; }
+sleep 0.2
 
-CHURN=$(measure_churn)
-read -r RPS_ACTIVE LATENCY_ACTIVE <<< "$CHURN"
-echo "Active RPS:        $RPS_ACTIVE Req/sec (Latency: $LATENCY_ACTIVE ms)"
-THROUGHPUT_ACTIVE=$(measure_throughput)
-echo "Active Throughput:   $(mbps "$THROUGHPUT_ACTIVE") Mbps"
-
-Q_AFTER=$(queue_counter)
-if [ "$Q_AFTER" -le "$Q_BEFORE" ] && [ "${BENCH_SKIP_QUEUE_CHECK:-0}" != 1 ]; then
-    echo "Error: no packets reached the NFQUEUE during the active phase; results are invalid." >&2
-    exit 1
+EBPF_ACTIVE=false
+grep -q "eBPF TCP tracker compiled and loaded successfully" /tmp/fiwu_run.log 2>/dev/null && EBPF_ACTIVE=true
+if [ "${FIWU_EBPF:-}" = 1 ] && [ "$EBPF_ACTIVE" != true ]; then
+    echo "Error: FIWU_EBPF=1 was requested, but eBPF did not load:" >&2; head -n 40 /tmp/fiwu_run.log >&2; exit 1
 fi
-echo "Total packets sent to Fiwu queue during benchmark: $((Q_AFTER - Q_BEFORE))"
+if [ "${FIWU_EBPF:-}" = 0 ] && [ "$EBPF_ACTIVE" = true ]; then
+    echo "Error: FIWU_EBPF=0 was requested, but eBPF was still active." >&2; exit 1
+fi
 
-pct() { awk "BEGIN {if ($2 > 0) printf \"%.1f\", ($1 / $2) * 100; else print 0}"; }
-LATENCY_DELTA=$(awk "BEGIN {printf \"%.3f\", $LATENCY_ACTIVE - $LATENCY_BASE}")
-RPS_PCT=$(pct "$RPS_ACTIVE" "$RPS_BASE")
-THROUGHPUT_PCT=$(pct "$THROUGHPUT_ACTIVE" "$THROUGHPUT_BASE")
+Q0=$(queue_counter); DROPS0=$(queue_drops)
+CONN_ACTIVE=$(measure_conn_rate)
+WRK_ERR=$(wrk_errors)
+[ -z "$WRK_ERR" ] || echo "WARNING: active wrk errors: $WRK_ERR" >&2
+Q1=$(queue_counter)
+BULK_ACTIVE=$(measure_throughput)
+Q2=$(queue_counter); DROPS2=$(queue_drops)
+echo "new connections/s: $CONN_ACTIVE   bulk: $BULK_ACTIVE Mbps"
 
-echo
-echo "========================================="
-echo "         BENCHMARK RESULTS               "
-echo "========================================="
-echo " Connection Overhead: $(awk "BEGIN {printf \"%+.3f\", $LATENCY_DELTA}") ms"
-echo " RPS Retained:        $RPS_PCT %"
-echo " Throughput Retained: $THROUGHPUT_PCT %"
-echo "========================================="
+kill -0 "$FIWU_PID" 2>/dev/null || { echo "Error: Fiwu died during the active phase; results are invalid." >&2; exit 1; }
+Q_CONN=$((Q1 - Q0)); Q_BULK=$((Q2 - Q1)); Q_DROPPED=$((DROPS2 - DROPS0))
+# Each request is a new connection, so each must queue >= 1 packet; fewer means Fiwu failed open.
+Q_EXPECT=$(calc "%d" "$CONN_ACTIVE * $WRK_TIME * 0.9")
+ALL_INSPECTED=true
+if [ "$Q_CONN" -lt "$Q_EXPECT" ]; then
+    ALL_INSPECTED=false
+    if [ "${BENCH_SKIP_QUEUE_CHECK:-0}" != 1 ]; then
+        echo "Error: only $Q_CONN packets queued for ~$Q_EXPECT connections; results are invalid." >&2
+        exit 1
+    fi
+fi
+
+# Closed loop (50 connections always busy): time per connection = connections / rate,
+# TCP handshake included. The difference is what Fiwu adds to each new connection.
+MS_BASE=$(calc "%.3f" "$WRK_CONNECTIONS * 1000 / $CONN_BASE")
+MS_ACTIVE=$(calc "%.3f" "$WRK_CONNECTIONS * 1000 / $CONN_ACTIVE")
+MS_ADDED=$(calc "%.3f" "$MS_ACTIVE - $MS_BASE")
+PKTS_PER_CONN=$(calc "%.1f" "$Q_CONN / ($CONN_ACTIVE * $WRK_TIME)")
+CONN_LOSS=$(loss_pct "$CONN_ACTIVE" "$CONN_BASE")
+BULK_LOSS=$(loss_pct "$BULK_ACTIVE" "$BULK_BASE")
+awk "BEGIN {exit !($BULK_LOSS < -10)}" && echo "WARNING: bulk loss < -10%: noisy baseline, don't trust it." >&2
 
 TAG=${OS_TAG#lxc:}; TAG=${TAG:-local}
+if [ -n "${BENCH_LABEL:-}" ]; then TAG="${TAG}_${BENCH_LABEL}"; elif [ -n "${FIWU_EBPF:-}" ]; then TAG="${TAG}_ebpf${FIWU_EBPF}"; fi
 OUT_FILE="benchmark_results_${TAG}.json"
-jq -n --arg sha "${CI_COMMIT_SHORT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}" --arg tag "$TAG" \
-    --argjson lb "$LATENCY_BASE" --argjson la "$LATENCY_ACTIVE" --argjson ld "$LATENCY_DELTA" \
-    --argjson rb "$RPS_BASE" --argjson ra "$RPS_ACTIVE" --argjson rp "$RPS_PCT" \
-    --argjson tb "$THROUGHPUT_BASE" --argjson ta "$THROUGHPUT_ACTIVE" --argjson tp "$THROUGHPUT_PCT" \
-    '{commit_sha: $sha, ($tag): {
-        baseline_latency_ms: $lb, active_latency_ms: $la, latency_overhead_ms: $ld,
-        baseline_rps: $rb, active_rps: $ra, rps_retention_pct: $rp,
-        baseline_throughput_mbps: $tb, active_throughput_mbps: $ta, throughput_retention_pct: $tp}}' > "$OUT_FILE"
-echo "Saved metrics to $OUT_FILE"
+# One top-level key per run, so the CI bundle job can merge files without losing anything.
+jq -n --arg tag "$TAG" --arg sha "${CI_COMMIT_SHORT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}" \
+    --arg kernel "$(uname -r)" --argjson rate "$BENCHMARK_RATE" \
+    --argjson cb "$CONN_BASE" --argjson ca "$CONN_ACTIVE" --argjson cl "$CONN_LOSS" \
+    --argjson mb "$MS_BASE" --argjson ma "$MS_ACTIVE" --argjson madd "$MS_ADDED" \
+    --argjson bb "$BULK_BASE" --argjson ba "$BULK_ACTIVE" --argjson bl "$BULK_LOSS" \
+    --argjson ppc "$PKTS_PER_CONN" --argjson qb "$Q_BULK" --argjson qd "$Q_DROPPED" \
+    --argjson ebpf "$EBPF_ACTIVE" --argjson inspected "$ALL_INSPECTED" --arg werr "${WRK_ERR:-none}" \
+    '{($tag): {
+        commit: $sha, kernel: $kernel, rate_cap: $rate,
+        conn_per_s:  {baseline: ($cb | round), fiwu: ($ca | round), loss_pct: $cl},
+        ms_per_conn: {baseline: $mb, fiwu: $ma, added: $madd},
+        bulk_mbps:   {baseline: ($bb | round), fiwu: ($ba | round), loss_pct: $bl},
+        packets:     {per_conn: $ppc, bulk: $qb, lost: $qd},
+        ebpf: $ebpf, all_inspected: $inspected, wrk_errors: $werr}}' > "$OUT_FILE"
+
+echo
+echo "=============================== RESULTS ($OUT_FILE) ==============================="
+jq . "$OUT_FILE"
