@@ -1,42 +1,62 @@
 import threading
 import socket
+import struct
 import time
 import json
 import os
-import re
-import subprocess
 from pyroute2.netlink import NLM_F_REQUEST
-from pyroute2.netlink.diag import DiagSocket
-import pyroute2.netlink.diag as diag_module
+from pyroute2.netlink.diag import DiagSocket, inet_diag_req, SOCK_DIAG_BY_FAMILY
 
 from fiwu.logger_config import logger
 
-# Dynamically resolve the correct kernel struct based on the installed library version
-InetDiagReq = getattr(diag_module, 'inet_diag_req_v2', getattr(diag_module, 'inet_diag_req', None))
+# Kernel UAPI (linux/inet_diag.h): ~0 in both cookie words = "don't check the cookie".
+# Required for an exact (non-dump) lookup; a zero cookie is rejected with ESTALE.
+INET_DIAG_NOCOOKIE = 0xFFFFFFFFFFFFFFFF
+TCP_ALL_STATES = 0xFFF  # bitmask of TCP_ESTABLISHED..TCP_NEW_SYN_RECV
+
+OWNER_CACHE_TTL = 1.0    # seconds a flow's owner (or miss) is trusted before asking the kernel again
+OWNER_CACHE_MAX = 4096   # prune expired entries beyond this many flows
+
+_diag_error_logged = False
 
 _recent_pids = []  # pids that recently owned a socket; checked first
 
-def _tcp_inode(src_ip: str, sport: int, dst_ip: str, dport: int) -> int:
-    """Exact IPv4 TCP 4-tuple lookup via pyroute2. Returns inode or 0."""
+def _sock_inode(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: int) -> int:
+    """Find the socket that sent an outgoing IPv4 TCP/UDP packet. Returns inode or 0.
+
+    src = this machine's side (the sending app's address/port), dst = the destination.
+    """
+    # TCP is looked up as sent (src, dst). UDP uses the kernel's receive-path
+    # lookup, which expects the tuple as a reply would carry it: (dst, src).
+    if proto == socket.IPPROTO_UDP:
+        src_ip, src_port, dst_ip, dst_port = dst_ip, dst_port, src_ip, src_port
     try:
         with DiagSocket() as diag:
-            msg = InetDiagReq()
-            msg['idiag_family'] = socket.AF_INET
-            msg['idiag_protocol'] = socket.IPPROTO_TCP
-            msg['idiag_states'] = 0xFFF
-            msg['idiag_id']['idiag_sport'] = sport
-            msg['idiag_id']['idiag_dport'] = dport
-            msg['idiag_id']['idiag_src'] = src_ip
-            msg['idiag_id']['idiag_dst'] = dst_ip
-            
-            # Send an exact match request (NLM_F_REQUEST without NLM_F_DUMP)
-            replies = diag.nlm_request(msg, 20, NLM_F_REQUEST)
-            for reply in replies:
-                if reply['header']['type'] == 20:
+            msg = inet_diag_req()
+            msg['sdiag_family'] = socket.AF_INET
+            msg['sdiag_protocol'] = proto
+            msg['idiag_states'] = TCP_ALL_STATES
+            msg['idiag_sport'] = src_port
+            msg['idiag_dport'] = dst_port
+            msg['idiag_src'] = _ipv4_words(src_ip)
+            msg['idiag_dst'] = _ipv4_words(dst_ip)
+            msg['idiag_cookie'] = INET_DIAG_NOCOOKIE
+
+            # Exact match request (NLM_F_REQUEST without NLM_F_DUMP)
+            for reply in diag.nlm_request(msg, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST):
+                if reply['header']['type'] == SOCK_DIAG_BY_FAMILY:
                     return reply.get('idiag_inode', 0)
-    except Exception:
-        pass
+    except Exception as e:
+        global _diag_error_logged
+        if not _diag_error_logged:  # once: a broken backend must be visible, but not flood the log
+            logger.warning(f"sock_diag lookup failed, connections will show as Unknown: {e}")
+            _diag_error_logged = True
     return 0
+
+
+def _ipv4_words(ip: str) -> tuple[int, int, int, int]:
+    """IPv4 string -> sock_diag address field (4 big-endian u32 words, sized for IPv6)."""
+    return (struct.unpack('!I', socket.inet_aton(ip))[0], 0, 0, 0)
 
 
 def _pid_owns(pid: int, target: str) -> bool:
@@ -52,9 +72,9 @@ def _pid_owns(pid: int, target: str) -> bool:
     return False
 
 
-def lookup_tcp_owner(src_ip: str, sport: int, dst_ip: str, dport: int) -> str | None:
-    """Resolve the process name owning an IPv4 TCP flow without forking. None if unknown."""
-    inode = _tcp_inode(src_ip, sport, dst_ip, dport)
+def lookup_owner(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: int) -> str | None:
+    """Name of the process that sent an outgoing IPv4 TCP/UDP packet, without forking. None if unknown."""
+    inode = _sock_inode(proto, src_ip, src_port, dst_ip, dst_port)
     if not inode:  # not found, or TIME_WAIT (inode 0)
         return None
     target = f"socket:[{inode}]"
@@ -78,7 +98,7 @@ def lookup_tcp_owner(src_ip: str, sport: int, dst_ip: str, dport: int) -> str | 
 class StateStore:
     """Manages persistent configuration and transient state for the firewall.
     
-    Handles port-to-process mapping, rule caching, and UI interaction locks.
+    Handles flow-to-process lookup, rule caching, and UI interaction locks.
     Thread-safe via internal locking mechanisms.
     """
 
@@ -88,73 +108,42 @@ class StateStore:
         self._ui_lock = threading.Lock()
 
         # Encapsulated state
-        self.port_map = {}
         self.pending_prompts = set()
         self.one_time_allow = set()
         self.one_time_block = set()
         self.cached_config = {}
         self.last_config_mtime = 0
-        self._miss_until = {}  # port -> monotonic time until which a failed lookup is not retried
-    # --- Port Mapping ---
-    def update_port_map(self, new_map: dict) -> None:
-        """Atomically replace the current port-to-process mapping."""
-        with self._data_lock:
-            self.port_map = new_map.copy()
+        self._owner_cache = {}  # (proto, src_ip, src_port, dst_ip, dst_port) -> (name, expires_at)
 
-    def get_service_for_port(self, local_port: int, flow: tuple | None = None) -> str:
-        """Retrieve the process name associated with a local port.
-        
-        Checks in-memory map first, then falls back to querying `ss` if missing.
-        Returns 'Unknown' if no service is found or an error occurs.
+    # --- Flow Ownership ---
+    def get_service_for_flow(self, proto: int, src_ip: str, src_port: int,
+                             dst_ip: str, dst_port: int) -> str:
+        """Name of the process that sent this outgoing IPv4 TCP/UDP packet, or 'Unknown'.
+
+        Every outgoing packet is queued, so results (including misses) are cached per
+        flow for OWNER_CACHE_TTL seconds; the kernel is asked at most once per flow per TTL.
+        Keyed by the full 5-tuple, so a reused source port can't inherit a stale owner.
         """
-        if not local_port:
+        if not src_port:
             return "Unknown"
+        key = (proto, src_ip, src_port, dst_ip, dst_port)
+        now = time.monotonic()
+        with self._data_lock:
+            hit = self._owner_cache.get(key)
+        if hit and hit[1] > now:
+            return hit[0]
+
+        try:
+            name = lookup_owner(proto, src_ip, src_port, dst_ip, dst_port) or "Unknown"
+        except Exception as e:
+            logger.error(f"Unexpected error resolving owner of source port {src_port}: {e}")
+            name = "Unknown"
 
         with self._data_lock:
-            if local_port in self.port_map:
-                return self.port_map[local_port]
-
-        # Fast path: exact netlink lookup for IPv4 TCP, no fork
-        if flow:
-            name = lookup_tcp_owner(flow[0], local_port, flow[1], flow[2])
-            if name:
-                with self._data_lock:
-                    self.port_map[local_port] = name
-                return name
-
-        # Recently failed lookup: don't fork ss again for this port
-        if self._miss_until.get(local_port, 0) > time.monotonic():
-            return "Unknown"
-
-        # Fallback: Query system sockets directly via ss command
-        try:
-            result = subprocess.run(
-                ["ss", "-tupna", f"sport = :{local_port}"],
-                capture_output=True,
-                text=True,
-                check=True
-            )
-            match = re.search(r'users:\(\("([^"]+)",pid=(\d+)', result.stdout)
-            
-            if match:
-                proc_name = match.group(1)
-                proc_pid = int(match.group(2))
-                
-                # If the PID matches our own process, identify as "fiwu"
-                service_name = "fiwu" if proc_pid == os.getpid() else proc_name
-                
-                with self._data_lock:
-                    self.port_map[local_port] = service_name
-                return service_name
-        except subprocess.SubprocessError as e:
-            logger.debug(f"Failed to query port {local_port} context: {e}")
-        except Exception as e:
-            logger.error(f"Unexpected error getting service context for port {local_port}: {e}")
-
-        # Don't cache the failure in port_map: the socket may just not be visible yet
-        self._miss_until[local_port] = time.monotonic() + 1.0
-            
-        return "Unknown"
+            if len(self._owner_cache) > OWNER_CACHE_MAX:
+                self._owner_cache = {k: v for k, v in self._owner_cache.items() if v[1] > now}
+            self._owner_cache[key] = (name, now + OWNER_CACHE_TTL)
+        return name
 
     # --- Config Management ---
 

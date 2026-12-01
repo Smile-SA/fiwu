@@ -1,5 +1,3 @@
-import os
-import re
 import sys
 import json
 import signal
@@ -43,35 +41,6 @@ def teardown_firewall() -> None:
         subprocess.run(["iptables", "-D", "OUTPUT", "!", "-o", "lo", "-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"], stderr=subprocess.DEVNULL)
     except Exception as e:
         logger.debug(f"Teardown cleanup exception: {e}")
-
-
-def refresh_port_map_worker(state_store: StateStore) -> None:
-    """Worker thread to update port-to-process mapping every 0.5s."""
-    while True:
-        try:
-            out = subprocess.run(["ss", "-tupna"], capture_output=True, text=True).stdout
-            new_map = {}
-            for line in out.splitlines():
-                if "users:" not in line:
-                    continue
-                cols = line.split()
-                local = cols[4].rsplit(":", 1)[-1]
-
-                # Regex to extract process name and PID from ss output format: users:(("name",pid=PID)
-                match = re.search(r'users:\(\("([^"]+)",pid=(\d+)', line)
-                if match and local.isdigit():
-                    proc_name = match.group(1)
-                    proc_pid = int(match.group(2))
-
-                    if proc_pid == os.getpid():
-                        new_map[int(local)] = "fiwu"
-                    else:
-                        new_map[int(local)] = proc_name
-            state_store.update_port_map(new_map)
-            
-        except Exception as e:
-            logger.debug(f"Port map refresh error: {e}")
-        threading.Event().wait(0.5)
 
 
 def clean_dead_processes_worker(state_store: StateStore) -> None:
@@ -137,7 +106,6 @@ def main() -> None:
         prewarm_popup()
 
     # Start background threads
-    threading.Thread(target=refresh_port_map_worker, args=(state_store,), daemon=True).start()
     threading.Thread(target=clean_dead_processes_worker, args=(state_store,), daemon=True).start()
 
     # Firewall setup and automatic exit teardown

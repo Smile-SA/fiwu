@@ -185,11 +185,11 @@ class PacketProcessor:
                 protocol = "ICMP"
                 icmp_type = payload[ihl]
 
-        # Identify the process/service by local port
+        # Identify the sending process from the packet's source address/port
         service_name = "Unknown"
         if protocol in ["TCP", "UDP"]:
-            flow = (socket.inet_ntoa(payload[12:16]), dst_ip, port) if protocol == "TCP" else None
-            service_name = self.state_store.get_service_for_port(local_port, flow)
+            src_ip = socket.inet_ntoa(payload[12:16])
+            service_name = self.state_store.get_service_for_flow(proto_num, src_ip, local_port, dst_ip, port)
         elif protocol == "ICMP" and icmp_type == 8:
             service_name = "ping"
 
