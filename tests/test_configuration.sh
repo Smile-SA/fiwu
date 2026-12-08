@@ -25,6 +25,52 @@ cp "$TEST_CONFIG_FILE" "$CONFIG_FILE"
 #log "Setup" "Displaying updated configuration file"
 #cat "$CONFIG_FILE"
 
+# ── Live block ────────────────────────────────────────────────────────────────
+# An open connection must be cut once its app gets blocked. Fiwu only sees a
+# connection's first packet, so the config watcher has to close it (≤ 1 s + audit).
+live_block_test() {
+    local port=18080 saved srv cli waited=0
+    saved=$(mktemp)
+    cp "$CONFIG_FILE" "$saved"
+
+    printf '{"gui": "dev", "default": "allow", "curl": "allowed"}\n' > "$CONFIG_FILE"
+    # Slow server (1 KB / 0.1 s), so curl's receive buffer stays empty and it sees
+    # the cut at once (a rate-limited client would first drain its buffered data)
+    python3 -c '
+import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); c, _ = s.accept()
+c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+while True:
+    c.sendall(b"x" * 1024); time.sleep(0.1)
+' "$port" >/dev/null 2>&1 & srv=$!
+    sleep 2
+    curl -s -o /dev/null "http://127.0.0.1:$port/" & cli=$!
+    sleep 2
+
+    if ! kill -0 "$cli" 2>/dev/null; then
+        fail; echo -e "  ${RED}✗ Live block: the curl download did not start${NC}"
+    else
+        printf '{"gui": "dev", "default": "allow", "curl": "blocked"}\n' > "$CONFIG_FILE"
+        while kill -0 "$cli" 2>/dev/null && [ "$waited" -lt 50 ]; do
+            sleep 0.1; waited=$((waited + 1))
+        done
+        if kill -0 "$cli" 2>/dev/null; then
+            fail; echo -e "  ${RED}✗ Live block: curl still connected 5 s after being blocked${NC}"
+        else
+            ok; echo -e "  ${GREEN}✓ Live block: curl cut $((waited / 10)).$((waited % 10)) s after being blocked${NC}"
+        fi
+    fi
+
+    kill "$cli" "$srv" 2>/dev/null; wait "$cli" "$srv" 2>/dev/null
+    cp "$saved" "$CONFIG_FILE"; rm -f "$saved"
+}
+
 # ── Call test_protocols.sh ────────────────────────────────────────────────────
 log "Calling test_protocols.sh"
-bash "$(dirname "$0")/test_protocols.sh"
+bash "$(dirname "$0")/test_protocols.sh"; rc=$?
+
+log "Live block" "an open connection must be cut once its app is blocked"
+live_block_test
+[ "$FAIL" -eq 0 ] || rc=1
+exit $rc

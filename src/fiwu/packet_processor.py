@@ -4,11 +4,14 @@ import threading
 import subprocess
 
 from fiwu.logger_config import logger
-from fiwu.state_store import StateStore
+from fiwu.state_store import StateStore, list_connections, socket_owners, destroy_connection
 from fiwu.gui.dialogs import ask_user_gui
 
 # Internal processes that get ignored
 INTERNAL_PROCESSES = {"systemd-run", "fiwu"}
+
+# IPv4 header (RFC 791): low 13 bits of the flags/fragment field = fragment offset
+IP_FRAG_OFFSET_MASK = 0x1FFF
 
 def kill_active_connections(service_name: str, dst_ip: str | None = None) -> None:
     """Immediately close active connections for a specific service.
@@ -153,6 +156,44 @@ class PacketProcessor:
         finally:
             self.state_store.release_prompt(prompt_key)
 
+    def _prompt_async(self, service_name: str, dst_ip: str, port: int | None) -> None:
+        """Ask the user in a background thread, at most one popup per service:destination."""
+        if self.state_store.claim_prompt(f"{service_name}:{dst_ip}"):
+            threading.Thread(
+                target=self.handle_new_service_async,
+                args=(service_name, dst_ip, port),
+                daemon=True
+            ).start()
+
+    def audit_connections(self) -> None:
+        """Re-check every open outgoing connection against the current rules.
+
+        Packets of established connections never reach process_packet (iptables only
+        queues new ones), so this runs at startup and after every config change:
+            - blocked connections are closed
+            - those of a service without a rule get the same popup as a new connection
+            - sockets without a known owner are left alone, as Unknown packets are accepted
+        """
+        config = self.state_store.get_config()
+        conns = list_connections()
+        owners = socket_owners() if conns else {}
+        for proto, src_ip, src_port, dst_ip, dst_port, inode in conns:
+            service_name = owners.get(inode)
+            if not service_name or service_name in INTERNAL_PROCESSES:
+                continue
+
+            action = self.state_store.match_rule(service_name, dst_ip, config)
+            if action is None:
+                if not self.dev_mode:
+                    self._prompt_async(service_name, dst_ip, dst_port)
+                    continue
+                default_policy = config.get("default", "allow").lower()
+                action = "ACCEPT" if default_policy == "allow" else "DROP"
+
+            if action == "DROP" and destroy_connection(proto, src_ip, src_port, dst_ip, dst_port):
+                protocol = "TCP" if proto == socket.IPPROTO_TCP else "UDP"
+                logger.info(f"[!!!] CUT | Process: {service_name} | Dest: {dst_ip}:{dst_port} | Proto: {protocol}")
+
     def process_packet(self, packet: object) -> None:
         """Main entry point for processing network packets.
         
@@ -174,7 +215,7 @@ class PacketProcessor:
         port, local_port, icmp_type = None, None, None
 
         # L4 header is only present in the first fragment
-        if (struct.unpack_from("!H", payload, 6)[0] & 0x1FFF) == 0 and len(payload) >= ihl + 4:
+        if (struct.unpack_from("!H", payload, 6)[0] & IP_FRAG_OFFSET_MASK) == 0 and len(payload) >= ihl + 4:
             if proto_num == 6:
                 protocol = "TCP"
                 local_port, port = struct.unpack_from("!HH", payload, ihl)
@@ -198,42 +239,18 @@ class PacketProcessor:
             packet.accept()
             return
 
-        action = None
-
-        # --- Rule Matching ---
-
-        # 1. Temporary session rules (Live Memory)
-        action = self.state_store.check_transient_rule(service_name, dst_ip)
-
-        # 2. Permanent rules (Config JSON)
-        if action is None and service_name in current_config:
-            service_rule = current_config[service_name]
-
-            if isinstance(service_rule, str):
-                action = "DROP" if service_rule == "blocked" else "ACCEPT"
-            elif isinstance(service_rule, dict):
-                # Global policy takes precedence over individual IP entries
-                if "global" in service_rule:
-                    action = "DROP" if service_rule["global"] == "blocked" else "ACCEPT"
-                elif dst_ip in service_rule:
-                    action = "DROP" if service_rule[dst_ip] == "blocked" else "ACCEPT"
+        # --- Rule Matching (one-time rules, then config) ---
+        action = self.state_store.match_rule(service_name, dst_ip, current_config)
 
         # --- New Service Handling ---
-        
-        prompt_key = f"{service_name}:{dst_ip}"
+
         if action is None and service_name != "Unknown":
             if self.dev_mode:
                 # In dev mode, bypass UI and strictly follow default policy
                 default_policy = current_config.get("default", "allow").lower()
                 action = "ACCEPT" if default_policy == "allow" else "DROP"
             else:
-                # Try to claim the prompt key (ensure unique popup)
-                if self.state_store.claim_prompt(prompt_key):
-                    threading.Thread(
-                        target=self.handle_new_service_async, 
-                        args=(service_name, dst_ip, port), 
-                        daemon=True
-                    ).start()
+                self._prompt_async(service_name, dst_ip, port)
 
                 # Drop packet while waiting for user decision
                 action = "DROP"

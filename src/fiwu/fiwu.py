@@ -23,34 +23,67 @@ def resolve_config_path() -> str:
 
 CONFIG_PATH = resolve_config_path()
 
+QUEUE = ["-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"]
+NEW_ONLY = ["-m", "conntrack", "--ctstate", "NEW"]
+
+# TCP/UDP: only a connection's first packet is queued; the kernel passes the rest.
+# Connections are re-checked by audit_connections when the config changes.
+# ICMP: every packet, since ping sockets can't be closed once allowed.
+FIREWALL_RULES = [
+    ["-p", "tcp", *NEW_ONLY, *QUEUE],
+    ["-p", "udp", *NEW_ONLY, *QUEUE],
+    ["-p", "icmp", *QUEUE],
+]
+
+# Rules from earlier versions; deleted too
+LEGACY_RULES = [
+    ["-p", "tcp", *QUEUE],
+    ["-p", "udp", *QUEUE],
+    ["-p", "udp", "--dport", "67", "-j", "ACCEPT"],
+    ["!", "-o", "lo", *QUEUE],
+]
+
+
 def setup_firewall() -> None:
     """Setup iptables rules to queue traffic to NFQUEUE 1."""
     teardown_firewall()
-    subprocess.run(["iptables", "-A", "OUTPUT", "-p", "tcp", "-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"], check=True)
-    subprocess.run(["iptables", "-A", "OUTPUT", "-p", "udp", "-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"], check=True)
-    subprocess.run(["iptables", "-A", "OUTPUT", "-p", "icmp", "-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"], check=True)
+    for rule in FIREWALL_RULES:
+        subprocess.run(["iptables", "-A", "OUTPUT", *rule], check=True)
 
 
 def teardown_firewall() -> None:
-    """Remove iptables rules added by setup_firewall."""
+    """Remove iptables rules added by setup_firewall (current and earlier versions)."""
     try:
-        subprocess.run(["iptables", "-D", "OUTPUT", "-p", "tcp", "-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"], stderr=subprocess.DEVNULL)
-        subprocess.run(["iptables", "-D", "OUTPUT", "-p", "udp", "-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"], stderr=subprocess.DEVNULL)
-        subprocess.run(["iptables", "-D", "OUTPUT", "-p", "icmp", "-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"], stderr=subprocess.DEVNULL)
-        subprocess.run(["iptables", "-D", "OUTPUT", "-p", "udp", "--dport", "67", "-j", "ACCEPT"], stderr=subprocess.DEVNULL)
-        subprocess.run(["iptables", "-D", "OUTPUT", "!", "-o", "lo", "-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"], stderr=subprocess.DEVNULL)
+        for rule in FIREWALL_RULES + LEGACY_RULES:
+            subprocess.run(["iptables", "-D", "OUTPUT", *rule], stderr=subprocess.DEVNULL)
     except Exception as e:
         logger.debug(f"Teardown cleanup exception: {e}")
 
 
-def clean_dead_processes_worker(state_store: StateStore) -> None:
-    """Worker thread to clean up dead processes every 2.0s."""
+def maintenance_worker(state_store: StateStore, packet_processor: PacketProcessor) -> None:
+    """Background loop, wakes every 1 s.
+
+    - Config changed on disk (GNOME prefs, manual edit), and once at startup:
+      re-check open connections against the rules.
+    - Every 2 s: drop one-time rules of processes that have exited.
+    """
+    seen_version = None
+    tick = 0
     while True:
         try:
-            state_store.clean_dead_processes()
+            state_store.get_config()
+            if state_store.config_version != seen_version:
+                seen_version = state_store.config_version
+                packet_processor.audit_connections()
         except Exception as e:
-            logger.debug(f"Process cleanup thread error: {e}")
-        threading.Event().wait(2.0)
+            logger.error(f"Connection audit error: {e}")
+        if tick % 2 == 0:
+            try:
+                state_store.clean_dead_processes()
+            except Exception as e:
+                logger.debug(f"Process cleanup thread error: {e}")
+        tick += 1
+        threading.Event().wait(1.0)
 
 
 def handle_sigterm(signum, frame) -> None:
@@ -105,12 +138,12 @@ def main() -> None:
     if not (dev_mode or force_zenity) and state_store.get_config().get("gui", "tkinter").lower() != "zenity":
         prewarm_popup()
 
-    # Start background threads
-    threading.Thread(target=clean_dead_processes_worker, args=(state_store,), daemon=True).start()
-
     # Firewall setup and automatic exit teardown
     atexit.register(teardown_firewall)
     setup_firewall()
+
+    # Start background threads
+    threading.Thread(target=maintenance_worker, args=(state_store, packet_processor), daemon=True).start()
 
     try:
         nfqueue = NetfilterQueue()

@@ -4,22 +4,40 @@ import struct
 import time
 import json
 import os
-from pyroute2.netlink import NLM_F_REQUEST
-from pyroute2.netlink.diag import DiagSocket, inet_diag_req, SOCK_DIAG_BY_FAMILY
+import errno
+from pyroute2.netlink import NLM_F_REQUEST, NLM_F_DUMP, NLM_F_ACK, nlmsgerr
+from pyroute2.netlink.diag import (DiagSocket, inet_diag_req, SOCK_DIAG_BY_FAMILY, SOCK_DESTROY,
+                                   SS_ALL, SS_LISTEN)
 
 from fiwu.logger_config import logger
 
 # Kernel UAPI (linux/inet_diag.h): ~0 in both cookie words = "don't check the cookie".
 # Required for an exact (non-dump) lookup; a zero cookie is rejected with ESTALE.
+# Not defined by pyroute2; the value is fixed kernel ABI, the same on every distro.
 INET_DIAG_NOCOOKIE = 0xFFFFFFFFFFFFFFFF
-TCP_ALL_STATES = 0xFFF  # bitmask of TCP_ESTABLISHED..TCP_NEW_SYN_RECV
 
 OWNER_CACHE_TTL = 1.0    # seconds a flow's owner (or miss) is trusted before asking the kernel again
 OWNER_CACHE_MAX = 4096   # prune expired entries beyond this many flows
 
 _diag_error_logged = False
+_destroy_error_logged = False
 
 _recent_pids = []  # pids that recently owned a socket; checked first
+
+
+def _diag_req(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: int) -> inet_diag_req:
+    """sock_diag request addressing one exact IPv4 socket."""
+    msg = inet_diag_req()
+    msg['sdiag_family'] = socket.AF_INET
+    msg['sdiag_protocol'] = proto
+    msg['idiag_states'] = SS_ALL
+    msg['idiag_sport'] = src_port
+    msg['idiag_dport'] = dst_port
+    msg['idiag_src'] = _ipv4_words(src_ip)
+    msg['idiag_dst'] = _ipv4_words(dst_ip)
+    msg['idiag_cookie'] = INET_DIAG_NOCOOKIE
+    return msg
+
 
 def _sock_inode(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: int) -> int:
     """Find the socket that sent an outgoing IPv4 TCP/UDP packet. Returns inode or 0.
@@ -32,15 +50,7 @@ def _sock_inode(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: i
         src_ip, src_port, dst_ip, dst_port = dst_ip, dst_port, src_ip, src_port
     try:
         with DiagSocket() as diag:
-            msg = inet_diag_req()
-            msg['sdiag_family'] = socket.AF_INET
-            msg['sdiag_protocol'] = proto
-            msg['idiag_states'] = TCP_ALL_STATES
-            msg['idiag_sport'] = src_port
-            msg['idiag_dport'] = dst_port
-            msg['idiag_src'] = _ipv4_words(src_ip)
-            msg['idiag_dst'] = _ipv4_words(dst_ip)
-            msg['idiag_cookie'] = INET_DIAG_NOCOOKIE
+            msg = _diag_req(proto, src_ip, src_port, dst_ip, dst_port)
 
             # Exact match request (NLM_F_REQUEST without NLM_F_DUMP)
             for reply in diag.nlm_request(msg, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST):
@@ -95,6 +105,83 @@ def lookup_owner(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: 
                 return None
     return None
 
+
+def list_connections() -> list[tuple[int, str, int, str, int, int]]:
+    """Open outgoing IPv4 TCP/UDP connections: (proto, src_ip, src_port, dst_ip, dst_port, inode).
+
+    One sock_diag dump per protocol. Skips listening and owner-less (TIME_WAIT) sockets,
+    unconnected UDP sockets, and inbound TCP connections (local port is a listening port).
+    """
+    conns, listening = [], set()
+    try:
+        with DiagSocket() as diag:
+            for proto in (socket.IPPROTO_TCP, socket.IPPROTO_UDP):
+                msg = inet_diag_req()
+                msg['sdiag_family'] = socket.AF_INET
+                msg['sdiag_protocol'] = proto
+                msg['idiag_states'] = SS_ALL
+                for r in diag.nlm_request(msg, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP):
+                    if r['header']['type'] != SOCK_DIAG_BY_FAMILY:
+                        continue
+                    if proto == socket.IPPROTO_TCP and r['idiag_state'] == SS_LISTEN:
+                        listening.add(r['idiag_sport'])
+                    elif r['idiag_inode'] and r['idiag_dport']:
+                        conns.append((proto, r['idiag_src'], r['idiag_sport'],
+                                      r['idiag_dst'], r['idiag_dport'], r['idiag_inode']))
+    except Exception as e:
+        logger.warning(f"sock_diag dump failed, open connections were not re-checked: {e}")
+        return []
+    return [c for c in conns if not (c[0] == socket.IPPROTO_TCP and c[2] in listening)]
+
+
+def socket_owners() -> dict[int, str]:
+    """Map socket inode -> owning process name, from a single pass over /proc/*/fd."""
+    owners = {}
+    me = os.getpid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+            with open(f"/proc/{pid}/comm") as f:
+                name = "fiwu" if int(pid) == me else f.read().strip()
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if link.startswith("socket:["):
+                owners.setdefault(int(link[8:-1]), name)
+    return owners
+
+
+def destroy_connection(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: int) -> bool:
+    """Close one socket immediately, as `ss -K` does; the app gets ECONNABORTED.
+
+    Needs CONFIG_INET_DIAG_DESTROY (on in Debian/Ubuntu/Fedora kernels). Unlike the
+    lookup in _sock_inode, the kernel's UDP destroy takes the tuple as sent (src, dst).
+    True if the kernel closed it.
+    """
+    global _destroy_error_logged
+    try:
+        with DiagSocket() as diag:
+            msg = _diag_req(proto, src_ip, src_port, dst_ip, dst_port)
+            reply = list(diag.nlm_request(msg, SOCK_DESTROY, NLM_F_REQUEST | NLM_F_ACK))[0]
+        ack = nlmsgerr(reply.data, offset=reply.offset)  # kernel's answer: 0 or -errno
+        ack.decode()
+        err = ack['error']
+    except Exception as e:
+        err = e
+    if err == 0:
+        return True
+    if err != -errno.ENOENT and not _destroy_error_logged:  # ENOENT: already closed
+        logger.warning(f"Socket destroy failed ({err}); blocked connections stay open until they end")
+        _destroy_error_logged = True
+    return False
+
+
 class StateStore:
     """Manages persistent configuration and transient state for the firewall.
     
@@ -113,6 +200,7 @@ class StateStore:
         self.one_time_block = set()
         self.cached_config = {}
         self.last_config_mtime = 0
+        self.config_version = 0  # bumped on every reload from disk; lets a watcher spot changes
         self._owner_cache = {}  # (proto, src_ip, src_port, dst_ip, dst_port) -> (name, expires_at)
 
     # --- Flow Ownership ---
@@ -120,8 +208,9 @@ class StateStore:
                              dst_ip: str, dst_port: int) -> str:
         """Name of the process that sent this outgoing IPv4 TCP/UDP packet, or 'Unknown'.
 
-        Every outgoing packet is queued, so results (including misses) are cached per
-        flow for OWNER_CACHE_TTL seconds; the kernel is asked at most once per flow per TTL.
+        A flow can be queued more than once (SYN retransmits while a popup is pending,
+        UDP until a reply, ICMP), so results (including misses) are cached per flow for
+        OWNER_CACHE_TTL seconds; the kernel is asked at most once per flow per TTL.
         Keyed by the full 5-tuple, so a reused source port can't inherit a stale owner.
         """
         if not src_port:
@@ -161,6 +250,7 @@ class StateStore:
                     with open(self.config_path, "r") as f:
                         self.cached_config = json.load(f)
                     self.last_config_mtime = current_mtime
+                    self.config_version += 1
             except (OSError, json.JSONDecodeError) as e:
                 logger.error(f"Config read error on {self.config_path}: {e}")
                 
@@ -180,6 +270,26 @@ class StateStore:
             except (OSError, TypeError) as e:
                 logger.error(f"Failed to save config to disk: {e}")
                 return False
+
+    # --- Rule Matching ---
+    def match_rule(self, service_name: str, dst_ip: str, config: dict) -> str | None:
+        """'ACCEPT' or 'DROP' for this service and destination; None if no rule covers it."""
+        # 1. Temporary session rules (Live Memory)
+        action = self.check_transient_rule(service_name, dst_ip)
+        if action is not None:
+            return action
+
+        # 2. Permanent rules (Config JSON)
+        service_rule = config.get(service_name)
+        if isinstance(service_rule, str):
+            return "DROP" if service_rule == "blocked" else "ACCEPT"
+        if isinstance(service_rule, dict):
+            # Global policy takes precedence over individual IP entries
+            if "global" in service_rule:
+                return "DROP" if service_rule["global"] == "blocked" else "ACCEPT"
+            if dst_ip in service_rule:
+                return "DROP" if service_rule[dst_ip] == "blocked" else "ACCEPT"
+        return None
 
     # --- Temporary (One-Time) Decisions ---
     def check_transient_rule(self, service_name: str, dst_ip: str) -> str | None:
