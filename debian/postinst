@@ -29,6 +29,13 @@ case "$1" in
             rm -rf "$BUILD_DIR"
         fi
 
+        # Group fiwu: change rules and edit config.json without sudo (usermod -aG fiwu <user>)
+        getent group fiwu >/dev/null || groupadd --system fiwu || true
+        if getent group fiwu >/dev/null && [ -f /etc/fiwu/config.json ] \
+                && [ "$(stat -c %G /etc/fiwu/config.json)" = root ]; then
+            chgrp fiwu /etc/fiwu/config.json && chmod 664 /etc/fiwu/config.json || true
+        fi
+
         # Clean up legacy /usr/local binary if it exists from older manual installs
         [ -f /usr/local/bin/fiwu ] && rm -f /usr/local/bin/fiwu || true
 
@@ -44,21 +51,8 @@ case "$1" in
             sed -i "s/\"shell-version\": \[.*\]/\"shell-version\": [\"$SHELL_VER\"]/" "$META_PATH" || true
         fi
 
-        # Detect Active Desktop User & Enable Extension
-        DESKTOP_USER="${SUDO_USER:-$(logname 2>/dev/null || true)}"
-        if [ -z "$DESKTOP_USER" ] || [ "$DESKTOP_USER" = "root" ]; then
-            DESKTOP_USER="$(loginctl list-users --no-legend 2>/dev/null | awk '$2 != "root" {print $2; exit}')"
-        fi
-
-        if [ -n "$DESKTOP_USER" ] && [ "$DESKTOP_USER" != "root" ] \
-            && [ -d "/run/user/$(id -u "$DESKTOP_USER")" ] \
-            && command -v gnome-extensions >/dev/null 2>&1; then
-            USER_UID="$(id -u "$DESKTOP_USER")"
-            runuser -u "$DESKTOP_USER" -- env \
-                XDG_RUNTIME_DIR="/run/user/$USER_UID" \
-                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$USER_UID/bus" \
-                gnome-extensions enable fiwu-toggle@rnd.smile.fr 2>/dev/null || true
-        fi
+        # Enable the GNOME extension for the desktop user (ready to click after the next login)
+        fiwu --gnome-extension enable || true
 
         # Reset any rate-limit or failed locks before systemd starts/enables the service
         if [ -d /run/systemd/system ]; then

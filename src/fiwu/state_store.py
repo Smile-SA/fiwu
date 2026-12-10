@@ -1,4 +1,7 @@
 import threading
+import contextlib
+import stat
+import tempfile
 import socket
 import struct
 import time
@@ -256,16 +259,35 @@ class StateStore:
                 
             return self.cached_config
 
-    def save_config(self, new_config: dict) -> bool:
+    def _write_atomic(self, new_config: dict) -> None:
+        """Write to a temp file and rename over the config, so readers never see a partial file."""
+        target = os.path.realpath(self.config_path)  # replace the file, not a symlink to it
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".config.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(new_config, f, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            st = os.stat(target) if os.path.exists(target) else None  # keep mode/owner; mkstemp makes 0600
+            os.chmod(tmp, stat.S_IMODE(st.st_mode) if st else 0o664)
+            if st and os.geteuid() == 0:  # only root can chown (dev runs as a user)
+                os.chown(tmp, st.st_uid, st.st_gid)
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    def save_config(self, new_config: dict, reaudit: bool = False) -> bool:
         """Save configuration to disk and update cache.
         """
         with self._data_lock:
             try:
-                with open(self.config_path, "w") as f:
-                    json.dump(new_config, f, indent=4)
-                
+                self._write_atomic(new_config)
                 self.cached_config = new_config
                 self.last_config_mtime = os.path.getmtime(self.config_path)
+                if reaudit:  # external change (GNOME prefs): re-check open connections
+                    self.config_version += 1
                 return True
             except (OSError, TypeError) as e:
                 logger.error(f"Failed to save config to disk: {e}")

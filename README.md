@@ -55,7 +55,7 @@ sudo ./install.sh
 ## Usage
 Fiwu firewall rules can be set in various ways:
 - **Through the popin:** a popin will open for each new connection. Users can click "Yes" or "No" to accept or block the connection permanently, resulting in a custom rule creation. Checking the "Only once" checkbox will make the rule non permanent. Checking "Apply to all IPs" will apply the allow or block decision permanently for any new IPfor the current process.
-- **Through the Gnome extension:** the Gnome extension enables to select the popin rendering engine (Zenity or Tkinter), define the default behavior (non-permanent block or allowed), and configure the firewall behavior for each known processes (allowed, custom, or blocked). In the custom case, an allow or block slider is made available at an IP level. 
+- **Through the Gnome extension:** the Gnome extension enables to select the popin rendering engine (Zenity or Tkinter) and configure the firewall behavior for each known processes (allowed, custom, or blocked). In the custom case, an allow or block slider is made available at an IP level. 
 - **Through the JSON file:** a JSON file can be edited in /etc/fiwu/config.json.
 
 
@@ -74,7 +74,6 @@ Clicking the Fiwu icon in the GNOME status menu opens a drop-down quick menu, cl
 - **Interface Selection**: Change the UI Mode layout via a drop-down menu (tkinter or zenity)
 - **tkinter mode**: Offers more control over each process enabling per-ip mode and One-Time Action button that does not mutate the persistent config.json and forgets the decision as soon as the application is closed.
 - **Zenity mode**: Acts strictly as a permanent prompt without per-ip control.
-- **Default Policy**: A master switch allowing you to enable Block by default to automatically drop traffic for all unlisted background processes.
 - **Rules Management**: A Clear all rules quick-action button to securely flush all previously saved blocked and allowed processes from the config file.
 - **Process Status Lists**: Dedicated sub-sections to visualize and track lists of blocked, custom, allowed Processes, each custom process further expands into showing their associated IPs status. Each process also includes a trash button to remove the process from the config file thereby allowing complete lifecycle management of individual rules.
 
@@ -100,7 +99,7 @@ options:
   -u, --upgrade         upgrade service
   -i, --reinstall       repair/reinstall (re-run install.sh)
   -g, --gui {zenity,tkinter}
-                        set GUI backend and restart service (zenity/tkinter)
+                        set the popup engine (zenity/tkinter), applied without a restart
   -x, --uninstall       uninstall fiwu
 ```
 

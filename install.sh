@@ -129,6 +129,9 @@ if [ "${IS_FEDORA}" = true ]; then
     install -d /usr/lib/systemd/system /etc/fiwu /etc/sudoers.d /usr/share/gnome-shell/extensions/fiwu-toggle@rnd.smile.fr
     install -m 644 fiwu.service /usr/lib/systemd/system/fiwu.service
     install -m 664 src/fiwu/config.json /etc/fiwu/config.json
+    # root:fiwu, as in debian/postinst and the spec
+    getent group fiwu >/dev/null || groupadd --system fiwu || true
+    getent group fiwu >/dev/null && chgrp fiwu /etc/fiwu/config.json || true
     ln -sf /etc/fiwu/config.json
 
     [ -d src/fiwu/gui/extension ] && cp -r src/fiwu/gui/extension/. /usr/share/gnome-shell/extensions/fiwu-toggle@rnd.smile.fr/

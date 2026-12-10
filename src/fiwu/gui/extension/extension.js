@@ -4,9 +4,7 @@ import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js'
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
-import GLib from 'gi://GLib';
-
-const SERVICE_NAME = 'fiwu.service';
+import { fiwuControl, watchService, startService } from './service.js';
 
 const ServiceToggle = GObject.registerClass(
 class ServiceToggle extends QuickSettings.QuickMenuToggle {
@@ -27,86 +25,33 @@ class ServiceToggle extends QuickSettings.QuickMenuToggle {
         this.menu.addMenuItem(settingsItem);
 
         this.checked = false;
-        this._watchService();
+        // Read the initial state, then keep the toggle synchronized
+        // with service changes made outside this extension.
+        this._service = watchService((active) => { this.checked = active; });
         this.connect('clicked', () => this._toggleService());
     }
 
-    _watchService() {
-        // systemd exposes each unit through a dynamically resolved object path.
-        Gio.DBus.system.call(
-            'org.freedesktop.systemd1',
-            '/org/freedesktop/systemd1',
-            'org.freedesktop.systemd1.Manager',
-            'LoadUnit',
-            new GLib.Variant('(s)', ['fiwu.service']),
-            new GLib.VariantType('(o)'),
-            Gio.DBusCallFlags.NONE,
-            -1,
-            null,
-            (conn, result) => {
-                try {
-                    const [path] = conn.call_finish(result).deepUnpack();
-
-                    // Read the initial state, then keep the toggle synchronized
-                    // with service changes made outside this extension.
-                    const proxy = Gio.DBusProxy.new_sync(
-                        Gio.DBus.system, Gio.DBusProxyFlags.NONE, null,
-                        'org.freedesktop.systemd1',
-                        path,
-                        'org.freedesktop.systemd1.Unit',
-                        null
-                    );
-
-                    const state = proxy.get_cached_property('ActiveState')?.unpack();
-                    this.checked = state === 'active';
-
-                    this._sigId = proxy.connect('g-properties-changed',
-                        (_proxy, changed) => {
-                            const v = changed.lookup_value('ActiveState',
-                                new GLib.VariantType('s'));
-                            if (v) this.checked = v.unpack() === 'active';
-                        }
-                    );
-                    this._proxy = proxy;
-
-                } catch (e) {
-                    console.error(`DBus watch error: ${e.message}`);
-                }
-            }
-        );
-    }
-
     _toggleService() {
-        const starting = this.checked;
         // Starting or stopping the service is paired with enabling or disabling
         // it so the current choice also controls the next boot.
-        const action = starting ? 'start' : 'stop';
-        const persist = starting ? 'enable' : 'disable';
+        // Stop goes through the daemon (fiwu --control); start stays on sudo, nothing listens while stopped
+        if (!this.checked) {
+            fiwuControl('stop', null, (error) => {
+                if (!error) return;
+                console.error(`Not stopped: ${error}`);
+                Main.notify('Fiwu not stopped', error);
+                this.checked = this._service.isActive();  // back to what systemd reports
+            });
+            return;
+        }
 
-        const run = (cmd) => {
-            try {
-                let proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
-                proc.wait_async(null, (proc, result) => {
-                    try {
-                        proc.wait_finish(result);
-                    } catch (e) {
-                        console.error(`Failed to execute systemctl: ${e.message}`);
-                        this.checked = !this.checked;
-                    }
-                });
-            } catch (e) {
-                console.error(`Failed to spawn subprocess: ${e.message}`);
-            }
-        };
-        run(['sudo', '/usr/bin/systemctl', action, SERVICE_NAME]);
-        run(['sudo', '/usr/bin/systemctl', persist, SERVICE_NAME]);
+        startService(() => { this.checked = !this.checked; });
     }
 
     destroy() {
         // The signal belongs to the unit proxy and must be disconnected before
         // the toggle is removed from the Quick Settings menu.
-        if (this._sigId) this._proxy.disconnectSignal(this._sigId);
-        this._proxy = null;
+        this._service.stop();
         super.destroy();
     }
 });

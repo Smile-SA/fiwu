@@ -11,9 +11,13 @@ Description=Per-process egress firewall for Linux with UI prompts
 After=network.target
 
 # Launch the Fiwu daemon via its module entry point.
+# Type=notify: started once the daemon reports READY=1 (rules, socket and queue in place).
 [Service]
-Type=simple
+Type=notify
 ExecStart=/usr/bin/python3 -m fiwu.fiwu
+
+# /run/fiwu (control socket for GNOME prefs), removed when the service stops.
+RuntimeDirectory=fiwu
 
 # Automatically restart the service if it crashes or exits unexpectedly.
 Restart=on-failure

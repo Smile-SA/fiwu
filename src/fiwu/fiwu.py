@@ -1,6 +1,11 @@
+import os
 import sys
+import grp
+import pwd
 import json
 import signal
+import socket
+import struct
 import atexit
 import threading
 import subprocess
@@ -22,6 +27,11 @@ def resolve_config_path() -> str:
     return str(DEV_CONFIG)
 
 CONFIG_PATH = resolve_config_path()
+
+# GNOME prefs and the CLI change rules through this socket (see control_server)
+CONTROL_SOCKET = "/run/fiwu/control.sock"
+CONTROL_GROUPS = {"sudo", "wheel", "admin", "fiwu"}
+CONTROL_MAX_REQUEST = 1 << 20  # bytes; a config is a few KB
 
 QUEUE = ["-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"]
 NEW_ONLY = ["-m", "conntrack", "--ctstate", "NEW"]
@@ -85,6 +95,121 @@ def maintenance_worker(state_store: StateStore, packet_processor: PacketProcesso
         tick += 1
         threading.Event().wait(1.0)
 
+def _peer_user(conn: socket.socket) -> tuple[int, bool]:
+    """(uid, allowed) of the process at the other end, as the kernel reports it (SO_PEERCRED)."""
+    _pid, uid, gid = struct.unpack(
+        "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    if uid == 0:
+        return uid, True
+    try:
+        gids = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)  # /etc/group now, no re-login needed
+    except (KeyError, OSError):
+        return uid, False
+    for g in gids:
+        try:
+            if grp.getgrgid(g).gr_name in CONTROL_GROUPS:
+                return uid, True
+        except KeyError:
+            continue
+    return uid, False
+
+
+# Run after the reply: the stop kills this process; start/enable stay in sudoers
+STOP_COMMAND = ["systemctl", "--no-block", "disable", "--now", "fiwu.service"]
+
+
+def _control_request(conn: socket.socket, state_store: StateStore) -> tuple[dict, bool]:
+    """{"op": "put", "config": {...}} or {"op": "stop"} -> (reply, stop after replying)."""
+    uid, allowed = _peer_user(conn)
+    if not allowed:
+        logger.warning(f"Control socket: uid {uid} refused (not root, admin, or in group fiwu)")
+        return {"ok": False, "error": "permission denied"}, False
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > CONTROL_MAX_REQUEST:
+            return {"ok": False, "error": "request too large"}, False
+    try:
+        req = json.loads(data)
+    except ValueError:
+        return {"ok": False, "error": "invalid JSON"}, False
+    op = req.get("op") if isinstance(req, dict) else None
+    if op == "stop":
+        logger.info(f"Service stop requested through the control socket by uid {uid}")
+        return {"ok": True}, True
+    if op != "put" or not isinstance(req.get("config"), dict):
+        return {"ok": False, "error": 'expected {"op": "put", "config": {...}} or {"op": "stop"}'}, False
+    old_gui = str(state_store.get_config().get("gui", "")).lower()
+    if not state_store.save_config(req["config"], reaudit=True):
+        return {"ok": False, "error": "could not write the config"}, False
+    logger.info(f"Config updated through the control socket by uid {uid}")
+    new_gui = str(req["config"].get("gui", "")).lower()
+    if new_gui != old_gui:
+        logger.info(f"Popup engine switched from '{old_gui}' to '{new_gui}'")
+        if new_gui in ("tkinter", "tk"):
+            prewarm_popup()  # first popup after the switch is instant
+    return {"ok": True}, False
+
+
+def open_control_socket(path: str = CONTROL_SOCKET) -> socket.socket | None:
+    """Bind the control socket; None (logged) if it can't be created."""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", mode=0o755, exist_ok=True)
+        if os.path.exists(path):
+            os.unlink(path)  # left by a run that didn't stop cleanly
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        os.chmod(path, 0o666)
+        srv.listen(8)
+        return srv
+    except OSError as e:
+        logger.error(f"Control socket unavailable, GNOME prefs can't change rules: {e}")
+        return None
+
+
+def control_server(state_store: StateStore, srv: socket.socket) -> None:
+    """One JSON line in, one out; anyone may connect (0666), callers are checked by kernel uid."""
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except OSError as e:
+            logger.debug(f"Control socket accept error: {e}")
+            continue
+        stop = False
+        with conn:
+            conn.settimeout(2.0)  # a stuck client must not block the next one
+            try:
+                reply, stop = _control_request(conn, state_store)
+                conn.sendall(json.dumps(reply).encode() + b"\n")
+            except (OSError, struct.error) as e:
+                logger.debug(f"Control socket client error: {e}")
+        if stop:
+            # Logged, not raised: an exception would end this thread
+            try:
+                result = subprocess.run(STOP_COMMAND, capture_output=True, text=True, timeout=10)
+                if result.returncode != 0:
+                    logger.error(f"systemctl stop failed (exit {result.returncode}): "
+                                 f"{result.stderr.strip()}")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                logger.error(f"systemctl stop failed: {e}")
+
+
+def sd_notify(state: str) -> None:
+    """Report state to systemd (Type=notify) via $NOTIFY_SOCKET; no-op outside systemd."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(state.encode(), addr)
+    except OSError as e:
+        logger.warning(f"systemd notify failed ({e}); `systemctl start` may time out")
+
 
 def handle_sigterm(signum, frame) -> None:
     """Signal handler to tear down firewall and exit."""
@@ -105,6 +230,7 @@ def main() -> None:
     if not force_zenity and not force_tk:
         config_file = Path(CONFIG_PATH)
         if not config_file.exists():
+            sd_notify(f"READY=1\nSTATUS=No config at {CONFIG_PATH}, not filtering")
             sys.exit(0)
 
         try:
@@ -115,13 +241,11 @@ def main() -> None:
             mode = "off"
 
         if mode == "off":
+            sd_notify('READY=1\nSTATUS="gui": "off" in config, not filtering')
             sys.exit(0)
-        elif mode == "zenity":
-            force_zenity = True
-        elif mode in ["tkinter", "tk"]:
-            force_tk = True
         elif mode == "dev":
             dev_mode = True
+        # zenity/tkinter are read per popup, so a switch applies live
 
     signal.signal(signal.SIGTERM, handle_sigterm)
     signal.signal(signal.SIGINT, handle_sigterm)
@@ -144,11 +268,15 @@ def main() -> None:
 
     # Start background threads
     threading.Thread(target=maintenance_worker, args=(state_store, packet_processor), daemon=True).start()
+    control = open_control_socket()
+    if control:
+        threading.Thread(target=control_server, args=(state_store, control), daemon=True).start()
 
     try:
         nfqueue = NetfilterQueue()
         nfqueue.bind(1, packet_processor.process_packet)
         logger.info("Fiwu running (Service Ready)...")
+        sd_notify("READY=1\nSTATUS=Filtering")  # `systemctl start` returns from here on
         nfqueue.run()
     except KeyboardInterrupt:
         logger.info("Program stopped")

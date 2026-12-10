@@ -37,7 +37,7 @@ else
 fi
 
 # 2. Verify Required Extension Files
-for file in metadata.json extension.js; do
+for file in metadata.json extension.js service.js; do
     if [ -f "$SYS_EXT_DIR/$file" ]; then
         ok "Found required extension file: $SYS_EXT_DIR/$file"
     else

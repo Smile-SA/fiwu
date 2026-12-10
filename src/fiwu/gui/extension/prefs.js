@@ -4,10 +4,9 @@ import Gtk from 'gi://Gtk';
 import Gdk from 'gi://Gdk';
 import GLib from 'gi://GLib';
 import { ExtensionPreferences } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import { fiwuControl, watchService, startService } from './service.js';
 
-const CONFIG_PATH = '/etc/fiwu/config.json';
-const POLL_INTERVAL = 2;
-const SERVICE_NAME = 'fiwu.service';
+const CONFIG_PATH = '/etc/fiwu/config.json';  // world-readable; read directly
 
 // These keys configure Fiwu itself; every other top-level key represents a process.
 const RESERVED_TOP_KEYS = new Set(['gui', 'default', 'block_processes', 'allow_processes']);
@@ -191,13 +190,13 @@ function makeTriState(initialMode, onChange) {
 export default class FiwuPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         ensureCustomCss(window.get_display());
+        this._window = window;  // toasts for failed writes (_putConfig)
 
         // The config and service are shared with the daemon, so this window
-        // treats them as external state and periodically reconciles its controls.
-        this._pollSourceId = null;
+        // treats them as external state and reconciles its controls on every change.
         this._lastKnownConfig = null;
-        this._serviceProxy = null;
-        this._serviceSigId = null;
+        this._writeQueue = [];
+        this._service = null;
         this._suppressToggle = false;
 
         this._processRows = new Map();
@@ -228,37 +227,17 @@ export default class FiwuPreferences extends ExtensionPreferences {
             model: Gtk.StringList.new(['zenity', 'tkinter']),
         });
 
+        let syncingGui = false;  // set while applyConfig fills the row, so a file read is not written back
         uiRow.connect('notify::selected', () => {
+            if (syncingGui) return;
             const selectedGui = ['zenity', 'tkinter'][uiRow.selected];
             const configUpdate = { gui: selectedGui };
 
-            this._writeConfig(configUpdate, () => {
-                this._setServiceActive(false);
-                this._setServiceActive(true);
-            });
+            // Applies live: popups read "gui" per prompt, no restart
+            this._writeConfig(configUpdate);
         });
 
         fiwuRow.add_row(uiRow);
-
-        const defaultGroup = new Adw.PreferencesGroup({ title: 'Default Policy' });
-        page.add(defaultGroup);
-
-        const defaultRow = new Adw.ActionRow({
-            title: 'Block by default',
-            subtitle: 'Block all unlisted processes',
-        });
-
-        const defaultToggle = new Gtk.Switch({ valign: Gtk.Align.CENTER });
-
-        defaultToggle.connect('notify::active', () => {
-            this._writeConfig({
-                default: defaultToggle.active ? 'block' : 'allow',
-            });
-        });
-
-        defaultRow.add_suffix(defaultToggle);
-        defaultRow.activatable_widget = defaultToggle;
-        defaultGroup.add(defaultRow);
 
         const clearRow = new Adw.ActionRow({
             title: 'Clear all rules',
@@ -344,7 +323,8 @@ export default class FiwuPreferences extends ExtensionPreferences {
         page.add(this._processGroup);
         page.add(dangerGroup);
 
-        this._watchService((active) => {
+        // Also called by _setServiceActive to snap the switch back after a refused stop
+        this._applyServiceState = (active) => {
             // Avoid sending a second systemctl request when D-Bus reports a
             // state change that was caused by the preferences window itself.
             this._suppressToggle = true;
@@ -362,30 +342,27 @@ export default class FiwuPreferences extends ExtensionPreferences {
                 fiwuRow.add_css_class('dim-label');
             }
 
-            for (const group of [defaultGroup, this._processGroup, dangerGroup]) {
+            for (const group of [this._processGroup, dangerGroup]) {
                 group.sensitive = active;
             }
 
             this._suppressToggle = false;
-        });
+        };
+        this._service = watchService(this._applyServiceState);
 
         const applyConfig = (config) => {
             if (!config) return;
 
-            // Polling is cheap, but rebuilding rows and controls for unchanged
-            // JSON would create needless signal traffic and visual churn.
+            // Rebuilding rows for unchanged JSON would create needless signal traffic and churn.
             const serialized = JSON.stringify(config);
             if (serialized === this._lastKnownConfig) return;
             this._lastKnownConfig = serialized;
 
             const guiIndex = ['zenity', 'tkinter'].indexOf(config.gui ?? 'zenity');
             if (uiRow.selected !== guiIndex) {
+                syncingGui = true;
                 uiRow.selected = guiIndex;
-            }
-
-            const shouldBlock = config.default === 'block';
-            if (defaultToggle.active !== shouldBlock) {
-                defaultToggle.active = shouldBlock;
+                syncingGui = false;
             }
 
             this._syncProcesses(config);
@@ -394,98 +371,39 @@ export default class FiwuPreferences extends ExtensionPreferences {
         this._applyConfig = applyConfig;
         this._readConfig(applyConfig);
 
-        this._pollSourceId = GLib.timeout_add_seconds(
-            GLib.PRIORITY_DEFAULT,
-            POLL_INTERVAL,
-            () => {
+        // inotify: daemon renames and editor saves both end with one CHANGES_DONE_HINT
+        this._configMonitor = Gio.File.new_for_path(CONFIG_PATH)
+            .monitor_file(Gio.FileMonitorFlags.NONE, null);
+        this._configMonitor.connect('changed', (_monitor, _file, _other, event) => {
+            if (event === Gio.FileMonitorEvent.CHANGES_DONE_HINT)
                 this._readConfig(applyConfig);
-                return GLib.SOURCE_CONTINUE;
-            }
-        );
+        });
 
         window.connect('destroy', () => {
             // Stop all GLib sources and D-Bus callbacks before the window dies.
-            if (this._pollSourceId !== null) {
-                GLib.source_remove(this._pollSourceId);
-                this._pollSourceId = null;
-            }
+            this._configMonitor.cancel();
+            this._configMonitor = null;
             if (autoRevertId !== null) {
                 GLib.source_remove(autoRevertId);
             }
-            if (this._serviceSigId !== null && this._serviceProxy) {
-                this._serviceProxy.disconnectSignal(this._serviceSigId);
-            }
-            this._serviceProxy = null;
+            this._service?.stop();
+            this._service = null;
         });
-    }
-
-    _watchService(callback) {
-        // Resolve the unit once, then observe ActiveState changes through D-Bus.
-        Gio.DBus.system.call(
-            'org.freedesktop.systemd1',
-            '/org/freedesktop/systemd1',
-            'org.freedesktop.systemd1.Manager',
-            'LoadUnit',
-            new GLib.Variant('(s)', [SERVICE_NAME]),
-            new GLib.VariantType('(o)'),
-            Gio.DBusCallFlags.NONE,
-            -1,
-            null,
-            (conn, result) => {
-                try {
-                    const [path] = conn.call_finish(result).deepUnpack();
-
-                    const proxy = Gio.DBusProxy.new_sync(
-                        Gio.DBus.system, Gio.DBusProxyFlags.NONE, null,
-                        'org.freedesktop.systemd1',
-                        path,
-                        'org.freedesktop.systemd1.Unit',
-                        null
-                    );
-
-                    this._serviceProxy = proxy;
-
-                    // Report the current state immediately, then forward future
-                    // changes to the preferences row.
-                    const state = proxy.get_cached_property('ActiveState')?.unpack();
-                    callback(state === 'active');
-
-                    this._serviceSigId = proxy.connect('g-properties-changed',
-                        (_proxy, changed) => {
-                            const v = changed.lookup_value('ActiveState',
-                                new GLib.VariantType('s'));
-                            if (v) callback(v.unpack() === 'active');
-                        }
-                    );
-                } catch (e) {
-                    console.error(`DBus watch error: ${e.message}`);
-                }
-            }
-        );
     }
 
     _setServiceActive(active) {
         // Keep runtime state and boot persistence aligned with one user action.
-        const action = active ? 'start' : 'stop';
-        const persist = active ? 'enable' : 'disable';
+        // Stop goes through the daemon (fiwu --control); start stays on sudo, nothing listens while stopped
+        if (!active) {
+            fiwuControl('stop', null, (error) => {
+                if (!error) return;
+                this._controlFailed('Not stopped', error);
+                this._applyServiceState?.(this._service?.isActive() ?? false);
+            });
+            return;
+        }
 
-        const run = (cmd) => {
-            try {
-                const proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
-                proc.wait_async(null, (proc, result) => {
-                    try {
-                        proc.wait_finish(result);
-                    } catch (e) {
-                        console.error(`Failed to execute systemctl: ${e.message}`);
-                    }
-                });
-            } catch (e) {
-                console.error(`Failed to spawn subprocess: ${e.message}`);
-            }
-        };
-
-        run(['sudo', '/usr/bin/systemctl', action, SERVICE_NAME]);
-        run(['sudo', '/usr/bin/systemctl', persist, SERVICE_NAME]);
+        startService();
     }
 
     _syncProcesses(config) {
@@ -667,79 +585,69 @@ export default class FiwuPreferences extends ExtensionPreferences {
     }
 
     _readConfig(callback) {
-        // The daemon config is root-owned; sudo is used only for this read,
-        // while parsing remains local to the preferences process.
-        try {
-            const proc = Gio.Subprocess.new(
-                ['sudo', '/usr/bin/cat', CONFIG_PATH],
-                Gio.SubprocessFlags.STDOUT_PIPE
-            );
+        // The config is world-readable (664), read in-process without sudo
+        Gio.File.new_for_path(CONFIG_PATH).load_contents_async(null, (file, result) => {
+            try {
+                const [, contents] = file.load_contents_finish(result);
+                callback(JSON.parse(new TextDecoder().decode(contents)));
+            } catch (e) {
+                // Invalid JSON from a hand edit: controls keep the last good state
+                console.error(`Config read error: ${e.message}`);
+                callback(null);
+            }
+        });
+    }
 
-            proc.communicate_utf8_async(null, null, (proc, result) => {
-                try {
-                    const [, stdout] = proc.communicate_utf8_finish(result);
-                    callback(JSON.parse(stdout));
-                } catch (e) {
-                    console.error(`Config parse error: ${e.message}`);
-                    callback(null);
-                }
-            });
-        } catch (e) {
-            console.error(`Read error: ${e.message}`);
-            callback(null);
-        }
+    _controlFailed(what, message) {
+        console.error(`${what}: ${message}`);
+        this._window?.add_toast(new Adw.Toast({ title: `${what}: ${message}`, timeout: 4 }));
+    }
+
+    _putConfig(config, callback, finish) {
+        fiwuControl('put', config, (error) => {
+            finish();
+            if (!error) {
+                if (callback) callback();
+                return;
+            }
+            this._controlFailed('Not saved', error);
+            // Snap the controls back to what the file really says
+            this._lastKnownConfig = null;
+            this._readConfig(this._applyConfig);
+        });
     }
 
     _writeConfig(patch, callback) {
         // Read the latest file before applying a small patch so unrelated rules
         // changed by the daemon or another preferences action are retained.
-        this._readConfig((fresh) => {
-            if (!fresh) return;
-
-            Object.assign(fresh, patch);
-
-            const jsonStr = JSON.stringify(fresh, null, 2);
-            const proc = Gio.Subprocess.new(
-                ['sudo', '/usr/bin/tee', CONFIG_PATH],
-                Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE
-            );
-
-            proc.communicate_utf8_async(jsonStr, null, (proc, result) => {
-                try {
-                    proc.communicate_utf8_finish(result);
-                    if (callback) callback();
-                } catch (e) {
-                    console.error(`Failed to write config: ${e.message}`);
-                }
-            });
-        });
+        this._queueWrite((fresh) => Object.assign(fresh, patch), callback);
     }
 
     _mutateConfig(mutator) {
         // Mutations use the same fresh-read pattern as patches, but expose the
         // whole object to callers that add or remove dynamic process rules.
+        this._queueWrite(mutator);
+    }
+
+    _queueWrite(mutator, callback) {
+        // One write at a time, each on a fresh read: quick changes keep their order and none is lost
+        this._writeQueue.push([mutator, callback]);
+        if (this._writeQueue.length === 1) this._nextWrite();
+    }
+
+    _nextWrite() {
+        const [mutator, callback] = this._writeQueue[0];
+        const finish = () => {
+            this._writeQueue.shift();
+            if (this._writeQueue.length) this._nextWrite();
+        };
         this._readConfig((fresh) => {
-            if (!fresh) return;
-
+            if (!fresh) {
+                finish();
+                return;
+            }
             mutator(fresh);
-
-            const json = JSON.stringify(fresh, null, 4);
-            const proc = Gio.Subprocess.new(
-                ['sudo', '/usr/bin/tee', CONFIG_PATH],
-                Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE
-            );
-
-            proc.communicate_async(
-                new TextEncoder().encode(json),
-                null,
-                (proc, result) => {
-                    try {
-                        proc.communicate_finish(result);
-                    } catch (e) {
-                        console.error(`Write error: ${e.message}`);
-                    }
-                }
-            );
+            this._putConfig(fresh, callback, finish);
         });
     }
 }

@@ -17,6 +17,11 @@ case "$1" in
             systemctl stop fiwu.service 2>/dev/null || true
             systemctl disable fiwu.service 2>/dev/null || true
         fi
+
+        # Disable the GNOME extension and remove its settings for every user.
+        if [ "$1" = remove ]; then
+            fiwu --gnome-extension remove || true
+        fi
         ;;
 
     upgrade|failed-upgrade)

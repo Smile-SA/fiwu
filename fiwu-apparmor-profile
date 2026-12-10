@@ -36,6 +36,9 @@ profile fiwu flags=(attach_disconnected) {
   /var/backups/fiwu/** rw,
   /var/log/fiwu.log* rw,
   /var/log/fiwu/** rw,
+  /run/fiwu/ rw,
+  /run/fiwu/** rw,
+  /run/systemd/notify w,
 
   # Subprocesses & System Utilities
   /bin/bash Ux,
@@ -48,6 +51,7 @@ profile fiwu flags=(attach_disconnected) {
   /{,usr/}{bin,sbin}/zenity Ux,
   /{,usr/}{bin,sbin}/runuser Ux,
   /{,usr/}{bin,sbin}/systemd-run Ux,
+  /{,usr/}bin/systemctl Ux,
 
   # Packaging, Scapy & System Inspection Requirements
   /etc/default/apport r,

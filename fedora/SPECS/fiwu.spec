@@ -29,6 +29,7 @@ BuildRequires:  pyproject-rpm-macros
 BuildRequires:  pkgconfig(libnetfilter_queue)
 BuildRequires:  systemd-rpm-macros
 
+Requires(pre):  shadow-utils
 Requires:       python3
 Requires:       python3-pyroute2
 Requires:       python3-tkinter
@@ -96,11 +97,26 @@ fi
 mkdir -p %{buildroot}%{_datadir}/gnome-shell/extensions/fiwu-toggle@rnd.smile.fr
 cp -r src/fiwu/gui/extension/. %{buildroot}%{_datadir}/gnome-shell/extensions/fiwu-toggle@rnd.smile.fr/
 
+%pre
+# Group fiwu: change rules and edit config.json without sudo (usermod -aG fiwu <user>)
+getent group fiwu >/dev/null || groupadd -r fiwu || :
+
 %post
 %systemd_post fiwu.service
+# root:fiwu, unless an admin already set another group (same as debian/postinst)
+if getent group fiwu >/dev/null && [ -f %{_sysconfdir}/fiwu/config.json ] \
+        && [ "$(stat -c %%G %{_sysconfdir}/fiwu/config.json)" = root ]; then
+    chgrp fiwu %{_sysconfdir}/fiwu/config.json && chmod 664 %{_sysconfdir}/fiwu/config.json || :
+fi
+# Enable the GNOME extension for the desktop user (ready to click after the next login)
+%{_bindir}/fiwu --gnome-extension enable || :
 
 %preun
 %systemd_preun fiwu.service
+# Full uninstall only (not upgrade): disable the GNOME extension, remove its settings for every user
+if [ "$1" -eq 0 ]; then
+    %{_bindir}/fiwu --gnome-extension remove || :
+fi
 
 %postun
 %systemd_postun_with_restart fiwu.service
