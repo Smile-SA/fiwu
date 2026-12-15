@@ -17,6 +17,8 @@ from types import SimpleNamespace
 # bypassing the per-popup python startup + imports + systemd-run + process scan.
 POPUP_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "popup_window.py")
 _PROC_INFO_TTL = 3600.0
+CLICK_GUARD = 0.5  # seconds a new popup ignores clicks, which may be meant for the previous one
+ZENITY_ANSWERS = {0: 0, 10: 1, 11: 3}  # Yes, No, closed; zenity's default exit 1 also means "failed to open"
 _proc_info_cache = {"ts": 0.0, "items": None}
 
 
@@ -124,8 +126,7 @@ class _PopupDaemon:
             proc.kill()
 
     def stop(self):
-        with self._lock:
-            self._stop_locked()
+        self._stop_locked()  # at exit, without the lock: ask() holds it while a popup is open
 
     def warm(self, s):
         with self._lock:
@@ -185,7 +186,7 @@ def ask_user_zenity(
     proper environment context.
     
     Returns:
-        0 if allowed, 1 if blocked, 3 if an error occurred or dialog was closed.
+        0 if allowed, 1 if blocked, 3 if the dialog was closed, None if it failed to open.
     """
     message = f"{service_name} wants to connect to {dst_ip}:{port}"
     
@@ -199,6 +200,7 @@ def ask_user_zenity(
         "systemd-run",
         "--pipe",
         "--user",
+        "--setenv=ZENITY_CANCEL=10", "--setenv=ZENITY_ESC=11",
         "zenity", "--question", 
         "--title=Fiwu Alert", 
         f"--text={message}",
@@ -208,14 +210,13 @@ def ask_user_zenity(
     
     try:
         result = subprocess.run(zenity_cmd, capture_output=True, text=True)
-        # Zenity returns 0 for Yes, 1 for Cancel/No
-        if result.returncode in [0, 1]:
-            return result.returncode
+        if result.returncode in ZENITY_ANSWERS:
+            return ZENITY_ANSWERS[result.returncode]
+        logger.error(f"[Zenity] popup failed (exit={result.returncode}): {result.stderr.strip()}")
     except Exception as e:
         logger.error(f"[Zenity] Exception running popup: {e}")
         
-    # Fallback to block on error
-    return 3
+    return None
 
 
 def ask_user_tkinter(
@@ -254,7 +255,7 @@ def ask_user_tkinter(
         inline_code = (
             f"import sys; sys.path.insert(0, {module_dir!r}); "
             f"from fiwu.gui.dialogs import ask_user_tkinter; "
-            f"sys.exit(ask_user_tkinter({service_name!r}, {dst_ip!r}, {port!r}))"
+            f"sys.exit(10 + ask_user_tkinter({service_name!r}, {dst_ip!r}, {port!r}))"  # a crash exits 1
         )
 
         cmd = [
@@ -271,13 +272,13 @@ def ask_user_tkinter(
 
         try:
             result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode in [0, 1, 2, 3, 4, 5]:
-                return result.returncode
+            if 10 <= result.returncode <= 15:
+                return result.returncode - 10
+            logger.error(f"[TK] popup failed (exit={result.returncode}): {result.stderr.strip()}")
         except Exception as e:
             logger.error(f"[TK] Exception running popup: {e}")
             
-        # Fallback to error state
-        return 3
+        return None
 
     # --- Native Tkinter Window Construction ---
     
@@ -394,7 +395,12 @@ def ask_user_tkinter(
     cb_once["widget"].pack(side="left", padx=(0, 28))
     cb_all["widget"].pack(side="left")
 
+    opened_at = time.monotonic()
+
     def finish():
+        if time.monotonic() - opened_at < CLICK_GUARD:
+            result['code'] = 3
+            return
         root.withdraw()
         if on_answer:
             on_answer(result['code'])
@@ -540,8 +546,8 @@ def ask_user_gui(
             try:
                 return ask_user_tkinter(service_name, dst_ip, port, user, display, wayland_display, xdg_runtime_dir, dbus_address)
             except Exception as e:
-                logger.error(f"Tkinter execution failed, defaulting return: {e}")
-                return 3
+                logger.error(f"Tkinter execution failed, no popup: {e}")
+                return None
     except Exception as e:
         logger.error(f"GUI session detection error: {e}")
-        return 3
+        return None

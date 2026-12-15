@@ -7,7 +7,10 @@ import struct
 import time
 import json
 import os
+import pwd
+import math
 import errno
+from types import SimpleNamespace
 from pyroute2.netlink import NLM_F_REQUEST, NLM_F_DUMP, NLM_F_ACK, nlmsgerr
 from pyroute2.netlink.diag import (DiagSocket, inet_diag_req, SOCK_DIAG_BY_FAMILY, SOCK_DESTROY,
                                    SS_ALL, SS_LISTEN)
@@ -21,6 +24,10 @@ INET_DIAG_NOCOOKIE = 0xFFFFFFFFFFFFFFFF
 
 OWNER_CACHE_TTL = 1.0    # seconds a flow's owner (or miss) is trusted before asking the kernel again
 OWNER_CACHE_MAX = 4096   # prune expired entries beyond this many flows
+
+PROMPT_TTL = 30.0        # seconds without a packet before a waiting popup is dropped
+
+RESOLVER_UID = next((u.pw_uid for u in pwd.getpwall() if u.pw_name == "systemd-resolve"), None)
 
 _diag_error_logged = False
 _destroy_error_logged = False
@@ -109,6 +116,14 @@ def lookup_owner(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: 
     return None
 
 
+def is_exempt(src_ip: str, src_port: int, dst_ip: str, dst_port: int, uid: int) -> bool:
+    """Traffic Fiwu never filters: DHCP, systemd-resolved's DNS, loopback except DNS (ALLOW_RULES in fiwu.py)."""
+    dhcp = src_port == 68 and dst_port == 67
+    resolver = uid == RESOLVER_UID and dst_port in (53, 853)
+    loopback = (dst_ip.startswith("127.") or dst_ip == src_ip) and dst_port != 53
+    return dhcp or resolver or loopback
+
+
 def list_connections() -> list[tuple[int, str, int, str, int, int]]:
     """Open outgoing IPv4 TCP/UDP connections: (proto, src_ip, src_port, dst_ip, dst_port, inode).
 
@@ -128,7 +143,8 @@ def list_connections() -> list[tuple[int, str, int, str, int, int]]:
                         continue
                     if proto == socket.IPPROTO_TCP and r['idiag_state'] == SS_LISTEN:
                         listening.add(r['idiag_sport'])
-                    elif r['idiag_inode'] and r['idiag_dport']:
+                    elif r['idiag_inode'] and r['idiag_dport'] and not is_exempt(
+                            r['idiag_src'], r['idiag_sport'], r['idiag_dst'], r['idiag_dport'], r['idiag_uid']):
                         conns.append((proto, r['idiag_src'], r['idiag_sport'],
                                       r['idiag_dst'], r['idiag_dport'], r['idiag_inode']))
     except Exception as e:
@@ -196,9 +212,10 @@ class StateStore:
         self.config_path = config_path
         self._data_lock = threading.Lock()
         self._ui_lock = threading.Lock()
+        self._prompt_added = threading.Condition(self._data_lock)
 
         # Encapsulated state
-        self.pending_prompts = set()
+        self.pending_prompts = {}  # "service:ip" -> waiting popup
         self.one_time_allow = set()
         self.one_time_block = set()
         self.cached_config = {}
@@ -364,21 +381,35 @@ class StateStore:
             logger.error(f"Unexpected error during process cleanup: {e}")
             
     # --- UI & Async Queue Locks ---
-    def claim_prompt(self, prompt_key: str) -> bool:
-        """Attempt to claim a unique prompt key.
-        
-        Returns True if the key was newly added (claim successful), False if it already exists.
-        """
-        with self._data_lock:
-            if prompt_key in self.pending_prompts:
-                return False
-            self.pending_prompts.add(prompt_key)
-            return True
+    def claim_prompt(self, service_name: str, dst_ip: str, port: int | None,
+                     src_port: int | None = None, open_conn: bool = False) -> None:
+        """Queue a popup, one per service:destination. A new connection moves it to the front."""
+        now = time.monotonic()
+        with self._prompt_added:
+            prompt = self.pending_prompts.setdefault(f"{service_name}:{dst_ip}", SimpleNamespace(
+                args=(service_name, dst_ip, port), asked=0.0, seen=0.0, src_ports=set()))
+            prompt.seen = max(prompt.seen, math.inf if open_conn else now)  # open: no new packets, never expires
+            if not open_conn and src_port not in prompt.src_ports:  # same source port = retransmit
+                prompt.src_ports.add(src_port)
+                prompt.asked = now
+            self._prompt_added.notify()
+
+    def next_prompt(self) -> tuple[str, str, int | None]:
+        """Wait for a popup to show, newest request first. It stays pending until release_prompt."""
+        with self._prompt_added:
+            while True:
+                for key, prompt in list(self.pending_prompts.items()):
+                    if time.monotonic() - prompt.seen > PROMPT_TTL:
+                        del self.pending_prompts[key]
+                        logger.info(f"[?] EXPIRED : {key} stopped trying before its popup was shown")
+                if self.pending_prompts:
+                    return max(self.pending_prompts.values(), key=lambda p: p.asked).args
+                self._prompt_added.wait()
 
     def release_prompt(self, prompt_key: str) -> None:
         """Remove a prompt key from the pending set."""
         with self._data_lock:
-            self.pending_prompts.discard(prompt_key)
+            self.pending_prompts.pop(prompt_key, None)
 
     @property
     def ui_lock(self) -> threading.Lock:

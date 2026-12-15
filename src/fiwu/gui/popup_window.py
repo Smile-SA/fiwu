@@ -49,7 +49,7 @@ def _popup_child(req: dict) -> None:
         try:
             code = ask_user_tkinter(req["service"], req["ip"], req["port"], on_answer=send)
         except Exception:
-            code = 3
+            code = -1  # failed, not an answer
         send(code)
     finally:
         os._exit(0)
@@ -57,7 +57,7 @@ def _popup_child(req: dict) -> None:
 
 def _supervise(req: dict) -> None:
     """Runs in a forked supervisor. Starts the real popup and, if that process dies
-    without exiting cleanly (Tk fatal X error, crash, kill), answers 'block' (3) so
+    without exiting cleanly (Tk fatal X error, crash, kill), answers 'failed' (-1) so
     fiwu never waits forever on a popup that no longer exists. Never returns."""
     try:
         try:
@@ -68,13 +68,13 @@ def _supervise(req: dict) -> None:
         try:
             pid = os.fork()
         except OSError:
-            _answer(req, 3)
+            _answer(req, -1)
             return
         if pid == 0:
             _popup_child(req)
         _, status = os.waitpid(pid, 0)
         if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
-            _answer(req, 3)
+            _answer(req, -1)
     finally:
         os._exit(0)
 
@@ -95,7 +95,7 @@ def serve() -> None:
         try:
             pid = os.fork()
         except OSError:
-            _answer(req, 3)
+            _answer(req, -1)
             continue
         if pid == 0:
             _supervise(req)

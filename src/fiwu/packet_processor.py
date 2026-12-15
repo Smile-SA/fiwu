@@ -2,6 +2,7 @@ import socket
 import struct
 import threading
 import subprocess
+import time
 
 from fiwu.logger_config import logger
 from fiwu.state_store import StateStore, list_connections, socket_owners, destroy_connection
@@ -12,6 +13,8 @@ INTERNAL_PROCESSES = {"systemd-run", "fiwu"}
 
 # IPv4 header (RFC 791): low 13 bits of the flags/fragment field = fragment offset
 IP_FRAG_OFFSET_MASK = 0x1FFF
+
+POPUP_RETRY_DELAY = 5.0  # seconds before asking again after a popup failed to open
 
 def kill_active_connections(service_name: str, dst_ip: str | None = None) -> None:
     """Immediately close active connections for a specific service.
@@ -31,6 +34,8 @@ def kill_active_connections(service_name: str, dst_ip: str | None = None) -> Non
             cols = line.split()
             local_addr = cols[4]
             peer_addr = cols[5]
+            if peer_addr.endswith(":67"):  # DHCP is never blocked
+                continue
 
             # If specific destination IP is required, filter by it
             if dst_ip:
@@ -64,6 +69,8 @@ class PacketProcessor:
         self.dev_mode = dev_mode
         self.force_zenity = force_zenity
         self.force_tk = force_tk
+        if not dev_mode:
+            threading.Thread(target=self._prompt_worker, daemon=True).start()
 
     def handle_new_service_async(
         self, 
@@ -76,6 +83,7 @@ class PacketProcessor:
         Coordinates with the state store to manage locking and rule updates.
         """
         prompt_key = f"{service_name}:{dst_ip}"
+        return_code = 3
 
         try:
             # Check if a global rule already exists to avoid redundant popups
@@ -108,6 +116,10 @@ class PacketProcessor:
                     force_tk=self.force_tk,
                     gui_engine_pref=current_cfg.get("gui", "tkinter").lower()
                 )
+
+                if return_code is None:  # popup failed, reason already logged; nothing recorded
+                    time.sleep(POPUP_RETRY_DELAY)
+                    return
 
                 # Handle One-Time (Memory) Rules
                 if return_code in [2, 3]:
@@ -154,16 +166,13 @@ class PacketProcessor:
         except Exception as e:
             logger.error(f"Error handling new service async for {service_name}: {e}", exc_info=True)
         finally:
-            self.state_store.release_prompt(prompt_key)
+            if return_code is not None:  # a failed popup stays queued
+                self.state_store.release_prompt(prompt_key)
 
-    def _prompt_async(self, service_name: str, dst_ip: str, port: int | None) -> None:
-        """Ask the user in a background thread, at most one popup per service:destination."""
-        if self.state_store.claim_prompt(f"{service_name}:{dst_ip}"):
-            threading.Thread(
-                target=self.handle_new_service_async,
-                args=(service_name, dst_ip, port),
-                daemon=True
-            ).start()
+    def _prompt_worker(self) -> None:
+        """Background thread: show the waiting popups one by one."""
+        while True:
+            self.handle_new_service_async(*self.state_store.next_prompt())
 
     def audit_connections(self) -> None:
         """Re-check every open outgoing connection against the current rules.
@@ -185,7 +194,7 @@ class PacketProcessor:
             action = self.state_store.match_rule(service_name, dst_ip, config)
             if action is None:
                 if not self.dev_mode:
-                    self._prompt_async(service_name, dst_ip, dst_port)
+                    self.state_store.claim_prompt(service_name, dst_ip, dst_port, open_conn=True)
                     continue
                 default_policy = config.get("default", "allow").lower()
                 action = "ACCEPT" if default_policy == "allow" else "DROP"
@@ -250,7 +259,7 @@ class PacketProcessor:
                 default_policy = current_config.get("default", "allow").lower()
                 action = "ACCEPT" if default_policy == "allow" else "DROP"
             else:
-                self._prompt_async(service_name, dst_ip, port)
+                self.state_store.claim_prompt(service_name, dst_ip, port, src_port=local_port)
 
                 # Drop packet while waiting for user decision
                 action = "DROP"

@@ -13,7 +13,7 @@ from pathlib import Path
 from netfilterqueue import NetfilterQueue
 
 from fiwu.logger_config import logger
-from fiwu.state_store import StateStore
+from fiwu.state_store import StateStore, RESOLVER_UID
 from fiwu.packet_processor import PacketProcessor
 from fiwu.gui.dialogs import prewarm_popup
 
@@ -36,6 +36,17 @@ CONTROL_MAX_REQUEST = 1 << 20  # bytes; a config is a few KB
 QUEUE = ["-j", "NFQUEUE", "--queue-num", "1", "--queue-bypass"]
 NEW_ONLY = ["-m", "conntrack", "--ctstate", "NEW"]
 
+# Never filtered, no popup; keep in sync with is_exempt in state_store.py
+ALLOW_RULES = [
+    ["-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"],  # DHCP
+    ["-o", "lo", "-p", "tcp", "!", "--dport", "53", "-j", "ACCEPT"],  # loopback, except apps' DNS to 127.0.0.53
+    ["-o", "lo", "-p", "udp", "!", "--dport", "53", "-j", "ACCEPT"],
+    ["-o", "lo", "-p", "icmp", "-j", "ACCEPT"],
+]
+if RESOLVER_UID is not None:  # systemd-resolved's own DNS; the kernel checks the uid, so it can't be faked
+    ALLOW_RULES += [["-p", proto, "-m", "multiport", "--dports", "53,853", "-m", "owner", "--uid-owner",
+                     str(RESOLVER_UID), "-j", "ACCEPT"] for proto in ("udp", "tcp")]
+
 # TCP/UDP: only a connection's first packet is queued; the kernel passes the rest.
 # Connections are re-checked by audit_connections when the config changes.
 # ICMP: every packet, since ping sockets can't be closed once allowed.
@@ -57,14 +68,14 @@ LEGACY_RULES = [
 def setup_firewall() -> None:
     """Setup iptables rules to queue traffic to NFQUEUE 1."""
     teardown_firewall()
-    for rule in FIREWALL_RULES:
-        subprocess.run(["iptables", "-A", "OUTPUT", *rule], check=True)
+    for rule in ALLOW_RULES + FIREWALL_RULES:
+        subprocess.run(["iptables", "-A", "OUTPUT", *rule], check=rule in FIREWALL_RULES)  # no allow rule = a popup
 
 
 def teardown_firewall() -> None:
     """Remove iptables rules added by setup_firewall (current and earlier versions)."""
     try:
-        for rule in FIREWALL_RULES + LEGACY_RULES:
+        for rule in ALLOW_RULES + FIREWALL_RULES + LEGACY_RULES:
             subprocess.run(["iptables", "-D", "OUTPUT", *rule], stderr=subprocess.DEVNULL)
     except Exception as e:
         logger.debug(f"Teardown cleanup exception: {e}")

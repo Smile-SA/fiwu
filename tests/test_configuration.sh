@@ -29,23 +29,28 @@ cp "$TEST_CONFIG_FILE" "$CONFIG_FILE"
 # An open connection must be cut once its app gets blocked. Fiwu only sees a
 # connection's first packet, so the config watcher has to close it (≤ 1 s + audit).
 live_block_test() {
-    local port=18080 saved srv cli waited=0
+    local port=18080 ns=fiwu_live ip=10.231.77.2 saved srv cli waited=0
+    # Server in a network namespace: loopback is not filtered
+    ip netns add "$ns"; ip link add fiwu_l0 type veth peer name fiwu_l1 netns "$ns"
+    command -v nmcli >/dev/null && nmcli device set fiwu_l0 managed no 2>/dev/null
+    ip addr add 10.231.77.1/30 dev fiwu_l0; ip link set fiwu_l0 up
+    ip -n "$ns" addr add "$ip/30" dev fiwu_l1; ip -n "$ns" link set fiwu_l1 up
     saved=$(mktemp)
     cp "$CONFIG_FILE" "$saved"
 
     printf '{"gui": "dev", "default": "allow", "curl": "allowed"}\n' > "$CONFIG_FILE"
     # Slow server (1 KB / 0.1 s), so curl's receive buffer stays empty and it sees
     # the cut at once (a rate-limited client would first drain its buffered data)
-    python3 -c '
+    ip netns exec "$ns" python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); c, _ = s.accept()
+s.bind(("", int(sys.argv[1]))); s.listen(); c, _ = s.accept()
 c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
 while True:
     c.sendall(b"x" * 1024); time.sleep(0.1)
 ' "$port" >/dev/null 2>&1 & srv=$!
     sleep 2
-    curl -s -o /dev/null "http://127.0.0.1:$port/" & cli=$!
+    curl -s -o /dev/null "http://$ip:$port/" & cli=$!
     sleep 2
 
     if ! kill -0 "$cli" 2>/dev/null; then
@@ -63,7 +68,7 @@ while True:
     fi
 
     kill "$cli" "$srv" 2>/dev/null; wait "$cli" "$srv" 2>/dev/null
-    cp "$saved" "$CONFIG_FILE"; rm -f "$saved"
+    cp "$saved" "$CONFIG_FILE"; rm -f "$saved"; ip netns delete "$ns"
 }
 
 # ── Call test_protocols.sh ────────────────────────────────────────────────────
