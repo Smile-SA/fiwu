@@ -2,9 +2,11 @@ Source: fiwu
 Section: python
 Priority: optional
 Maintainer: Smile R&D <rnd@smile.fr>
-Build-Depends: cython3 (>= 0.29.28),
+Build-Depends: clang,
+               cython3 (>= 0.29.28),
                debhelper-compat (= 13),
                dh-python,
+               libbpf-dev,
                libnetfilter-queue-dev,
                pkg-config,
                pybuild-plugin-pyproject,
@@ -20,13 +22,10 @@ Package: fiwu
 Architecture: any
 # Safe handling for distros that come with netfilterqueue
 Depends: apparmor,
-         apparmor-profiles,
-         apparmor-utils,
          build-essential,
          cython3,
          dbus-x11,
          gnome-shell-extensions,
-         gnome-tweaks,
          iproute2,
          iptables,
          libnetfilter-queue-dev,
@@ -39,6 +38,8 @@ Depends: apparmor,
          ${misc:Depends},
          ${python3:Depends},
          ${shlibs:Depends}
+# eBPF owner lookup >> netlink
+Recommends: libbpf1 | libbpf0
 Description: Per-process egress firewall for Linux with UI prompts
  Fiwu intercepts outgoing network connections via NFQUEUE and
  prompts the user to allow or block each process on first contact.

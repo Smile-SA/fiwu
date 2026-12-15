@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 from netfilterqueue import NetfilterQueue
 
+from fiwu import ebpf_tracker
 from fiwu.logger_config import logger
 from fiwu.state_store import StateStore, RESOLVER_UID
 from fiwu.packet_processor import PacketProcessor
@@ -222,6 +223,13 @@ def sd_notify(state: str) -> None:
         logger.warning(f"systemd notify failed ({e}); `systemctl start` may time out")
 
 
+def load_tcp_tracker() -> ebpf_tracker.TcpTracker | None:
+    """eBPF owner lookup for TCP if it loads, else None (netlink). Logs which one, and why."""
+    tracker, reason = ebpf_tracker.load()
+    logger.info(ebpf_tracker.describe(tracker, reason))
+    return tracker
+
+
 def handle_sigterm(signum, frame) -> None:
     """Signal handler to tear down firewall and exit."""
     try:
@@ -261,7 +269,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, handle_sigterm)
     signal.signal(signal.SIGINT, handle_sigterm)
 
-    state_store = StateStore(CONFIG_PATH)
+    state_store = StateStore(CONFIG_PATH, tcp_tracker=load_tcp_tracker())
     packet_processor = PacketProcessor(
         state_store=state_store,
         dev_mode=dev_mode,

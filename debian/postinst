@@ -12,17 +12,23 @@ case "$1" in
             CD_DIR=$(find "$BUILD_DIR" -maxdepth 1 -type d -name "NetfilterQueue-*")
             if [ -n "$CD_DIR" ] && [ -d "$CD_DIR" ]; then
                 echo "Compiling NetfilterQueue C extension natively for host Python..."
+                # cython/gcc output goes to a log, printed only if no _impl.so comes out of it
+                BUILD_LOG="$BUILD_DIR/build.log"
                 (
                     cd "$CD_DIR"
-                    cython3 -3 --fast-fail netfilterqueue/_impl.pyx || true
+                    cython3 -3 --fast-fail netfilterqueue/_impl.pyx >>"$BUILD_LOG" 2>&1 || true
                     PY_INC="$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))' 2>/dev/null || true)"
                     if [ -n "$PY_INC" ] && [ -f "netfilterqueue/_impl.c" ]; then
-                        gcc -shared -fPIC -O2 -I"$PY_INC" netfilterqueue/_impl.c -lnetfilter_queue -o _impl.so || true
+                        gcc -shared -fPIC -O2 -I"$PY_INC" netfilterqueue/_impl.c -lnetfilter_queue -o _impl.so >>"$BUILD_LOG" 2>&1 || true
                     fi
                     if [ -f "_impl.so" ]; then
                         install -d "$PY_DIST/netfilterqueue"
                         install -m 644 netfilterqueue/*.py "$PY_DIST/netfilterqueue/"
                         install -m 644 _impl.so "$PY_DIST/netfilterqueue/_impl.so"
+                    else
+                        # "[fiwu] " lines are shown by install.sh even when dpkg succeeds
+                        sed 's/^/[fiwu] /' "$BUILD_LOG" >&2
+                        echo "[fiwu] NetfilterQueue compile failed (log above)" >&2
                     fi
                 ) || true
             fi
@@ -63,6 +69,7 @@ case "$1" in
         # Final Messages
         echo ""
         echo "Fiwu has been successfully installed."
+        python3 -m fiwu.ebpf_tracker 2>/dev/null || true
         echo "Please run the service with 'fiwu -e' or 'fiwu' to see all options."
         echo "Alternatively, logout and log back in to use the GNOME Shell extension."
         echo ""        

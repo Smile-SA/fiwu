@@ -28,6 +28,9 @@ BuildRequires:  python3-Cython
 BuildRequires:  pyproject-rpm-macros
 BuildRequires:  pkgconfig(libnetfilter_queue)
 BuildRequires:  systemd-rpm-macros
+# eBPF tracker, compiled once at build (CO-RE); users only need the libbpf runtime
+BuildRequires:  clang
+BuildRequires:  libbpf-devel
 
 Requires(pre):  shadow-utils
 Requires:       python3
@@ -37,8 +40,9 @@ Requires:       iproute
 Requires:       iptables
 Requires:       dbus-x11
 Requires:       gnome-extensions-app
-Requires:       gnome-tweaks
 Requires:       libnetfilter_queue
+# eBPF owner lookup >> netlink
+Recommends:     libbpf
 
 Obsoletes:      python3-netfilterqueue < %{version}-%{release}
 Conflicts:      python3-netfilterqueue
@@ -59,6 +63,7 @@ for quick enable/disable from the system menu.
 
 %build
 %pyproject_wheel
+clang -O2 -g -target bpf -c src/fiwu/ebpf/fiwu_tracker.bpf.c -o fiwu_tracker.bpf.o
 
 %install
 %pyproject_install
@@ -80,6 +85,9 @@ if ! %{python3} -m pip install --no-cache-dir --no-deps --no-build-isolation \
           --target %{buildroot}%{python3_sitelib} )
     rm -rf %{_builddir}/nfq_build
 fi
+
+# eBPF tracker object
+install -D -m 644 fiwu_tracker.bpf.o %{buildroot}%{_prefix}/lib/fiwu/fiwu_tracker.bpf.o
 
 # Configuration & service unit (mirrors override_dh_auto_install)
 install -D -m 664 src/fiwu/config.json %{buildroot}%{_sysconfdir}/fiwu/config.json
@@ -110,6 +118,8 @@ if getent group fiwu >/dev/null && [ -f %{_sysconfdir}/fiwu/config.json ] \
 fi
 # Enable the GNOME extension for the desktop user (ready to click after the next login)
 %{_bindir}/fiwu --gnome-extension enable || :
+# Which owner lookup Fiwu will use (eBPF or netlink), and why
+%{python3} -m fiwu.ebpf_tracker 2>/dev/null || :
 
 %preun
 %systemd_preun fiwu.service
@@ -133,6 +143,7 @@ fi
 %config(noreplace) %{_sysconfdir}/fiwu/config.json
 %attr(0440,root,root) %{_sysconfdir}/sudoers.d/fiwu-toggle
 %{_unitdir}/fiwu.service
+%{_prefix}/lib/fiwu/
 %{_datadir}/gnome-shell/extensions/fiwu-toggle@rnd.smile.fr/
 # AppArmor profile path - add back here (uncommented) if you re-enable
 # the fiwu-apparmor-profile install step above.

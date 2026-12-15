@@ -28,6 +28,7 @@ profile fiwu flags=(attach_disconnected) {
   /usr/bin/python3* ix,
   /usr/lib/python3** r,
   /usr/local/lib/python3** r,
+  /usr/lib/fiwu/** r,
 
   # Fiwu System Paths & Logging
   /etc/fiwu/ r,

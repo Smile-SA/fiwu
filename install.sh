@@ -8,7 +8,6 @@ set -e
 echo ""
 
 # --- Parse CLI Options ---
-IS_UBUNTU="${IS_UBUNTU:-auto}"
 BUILD_LOCAL=false
 
 while [ "$#" -gt 0 ]; do
@@ -45,16 +44,6 @@ rm -f /usr/local/bin/fiwu /usr/local/bin/fiwu-daemon
 rm -rf /opt/fiwu
 
 # --- Detect Distribution ---
-if [ "$IS_UBUNTU" = "auto" ]; then
-    IS_UBUNTU=false
-    if [ -f /etc/os-release ]; then
-      . /etc/os-release
-      if [ "${ID}" = "ubuntu" ] || echo "${ID_LIKE}" | grep -q "ubuntu"; then
-        IS_UBUNTU=true
-      fi
-    fi
-fi
-
 if [ -f /etc/os-release ]; then
         . /etc/os-release
 fi
@@ -73,14 +62,15 @@ run_step() {
 
     echo "${message}"
 
-    if "$@" >"${logfile}" 2>&1; then
+    "$@" >"${logfile}" 2>&1 && {
+        grep -o '\[fiwu\] .*' "${logfile}" >&2 || true
         rm -f "${logfile}"
         return 0
-    fi
+    }
 
     local status=$?
     cat "${logfile}" >&2
-    printf '%s failed\n' "${message}" >&2
+    printf '%s failed (exit %d)\n' "${message}" "${status}" >&2
     rm -f "${logfile}"
     return "${status}"
 }
@@ -94,52 +84,30 @@ elif [ -d "dist" ]; then
 fi
 
 if [ "${IS_FEDORA}" = true ]; then
-    # Fedora/RHEL Installation Path
-    WHEEL_FILE=""
-    [ -n "$ART_DIR" ] && WHEEL_FILE=$(ls -1 "${ART_DIR}"/*.whl 2>/dev/null | head -n 1)
+    # Fedora/RHEL Installation Path: the RPM carries the service, config, sudoers rule,
+    # extension and NetfilterQueue, like the .deb does
+    RPM_FILES=()
+    if [ "$BUILD_LOCAL" = true ]; then
+        run_step "Installing build dependencies" dnf install -y python3 iptables gcc python3-devel make redhat-rpm-config libnetfilter_queue-devel rpm-build python3-wheel python3-setuptools python3-pip python3-Cython python3-build python3-pyroute2 systemd-rpm-macros clang libbpf-devel || true
+        run_step "Creating source sdist" python3 -m build --sdist -o dist || true
 
-    if [ -z "$WHEEL_FILE" ]; then
-        if [ "$BUILD_LOCAL" = true ]; then
-            run_step "Installing build dependencies" dnf install -y python3 iptables gcc python3-devel make redhat-rpm-config libnetfilter_queue-devel rpm-build python3-wheel python3-setuptools python3-pip python3-Cython python3-build python3-pyroute2 systemd-rpm-macros|| true
-            run_step "Creating source sdist" python3 -m build --sdist -o dist || true
-
-            if [ -n "$ART_DIR" ]; then
-                ART_DIR="$(cd "$ART_DIR" && pwd)"
-            fi
-
-            pushd fedora >/dev/null
-            bash build.sh "$ART_DIR"
-            popd >/dev/null
-            
-            WHEEL_FILE=$(ls -1 "${ART_DIR}"/*.whl 2>/dev/null | head -n 1)
-        else
-            echo "Error: No pre-built package found in dist/ and --build-local was not specified during install" >&2
-            echo "Fiwu is also available over PPA for LTS distributions:" >&2
-            echo "  sudo add-apt-repository ppa:rnd-smile/fiwu && sudo apt-get install fiwu" >&2
-            exit 1
+        if [ -n "$ART_DIR" ]; then
+            ART_DIR="$(cd "$ART_DIR" && pwd)"
         fi
+
+        pushd fedora >/dev/null
+        run_step "Building Fiwu" bash build.sh "$ART_DIR"
+        popd >/dev/null
+        mapfile -t RPM_FILES < <(ls -1 fedora/.rpmbuild/RPMS/*/*.rpm 2>/dev/null)
+    elif [ -n "$ART_DIR" ]; then
+        mapfile -t RPM_FILES < <(ls -1 "${ART_DIR}"/*.rpm 2>/dev/null | grep -v '\.src\.rpm$')
     fi
-
-    if [ -n "$WHEEL_FILE" ]; then
-        run_step "Installing runtime dependencies" dnf install -y python3 iptables gcc python3-devel libnetfilter_queue-devel || true
-        run_step "Installing PIP dependencies" python3 -m pip install --no-deps NetfilterQueue pyroute2 || true
-        run_step "Installing pre-built wheel" python3 -m pip install --no-deps --upgrade "$WHEEL_FILE" || true
+    if [ "${#RPM_FILES[@]}" -eq 0 ]; then
+        echo "Error: No pre-built package found in dist/ and --build-local was not specified during install" >&2
+        exit 1
     fi
-
-    install -d /usr/lib/systemd/system /etc/fiwu /etc/sudoers.d /usr/share/gnome-shell/extensions/fiwu-toggle@rnd.smile.fr
-    install -m 644 fiwu.service /usr/lib/systemd/system/fiwu.service
-    install -m 664 src/fiwu/config.json /etc/fiwu/config.json
-    # root:fiwu, as in debian/postinst and the spec
-    getent group fiwu >/dev/null || groupadd --system fiwu || true
-    getent group fiwu >/dev/null && chgrp fiwu /etc/fiwu/config.json || true
-    ln -sf /etc/fiwu/config.json
-
-    [ -d src/fiwu/gui/extension ] && cp -r src/fiwu/gui/extension/. /usr/share/gnome-shell/extensions/fiwu-toggle@rnd.smile.fr/
-    [ -f debian/fiwu-toggle.sudoers ] && install -m 0440 debian/fiwu-toggle.sudoers /etc/sudoers.d/fiwu-toggle
-
-    if [ -d /run/systemd/system ]; then
-        systemctl daemon-reload 2>/dev/null || true
-    fi
+    # dnf's output, including the %post scriptlet's, is shown only if the install fails
+    run_step "Installing Fiwu" dnf install -y "${RPM_FILES[@]}"
 else
     # Debian/Ubuntu Installation Path
     if [ "$BUILD_LOCAL" = true ]; then
@@ -147,7 +115,7 @@ else
         rm -rf dist/fiwu_*.deb ../fiwu_*.deb ../fiwu_*.changes ../fiwu_*.buildinfo \
                debian/*.substvars debian/files debian/fiwu/ .pybuild/ src/*.egg-info/
 
-        run_step "Updating package list" apt-get update -qq
+        run_step "Updating package list" apt-get update -qq || true   # a broken third-party repo must not block the install
         run_step "Installing build dependencies" bash -c "apt-get install -y build-essential devscripts equivs && mk-build-deps -i -r -t \"apt-get -y --no-install-recommends\" debian/control"
         run_step "Building Fiwu" dpkg-buildpackage -us -uc -b
         
@@ -195,6 +163,7 @@ fi
 # Final messages
 echo ""
 echo "Fiwu has been successfully installed."
+python3 -m fiwu.ebpf_tracker 2>/dev/null || true
 echo -e "Please run the service with \e[1mfiwu -e\e[0m or \e[1mfiwu\e[0m to see all options."
 echo "Alternatively, you can also logout and log back in to use the Fiwu service extension from the system menu."
 echo ""

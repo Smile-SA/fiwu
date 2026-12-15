@@ -10,9 +10,10 @@
 #
 # Env: BENCHMARK_RATE   cap wrk at N req/s (0 = uncapped, default)
 #      WRK_TIME         seconds per wrk run (default 5)
-#      FIWU_EBPF=0|1    passed to Fiwu and verified, only when set (branches with eBPF)
 #      BENCH_LABEL      result-name suffix;  OS_TAG  result-name prefix (CI)
 #      BENCH_SKIP_QUEUE_CHECK=1  don't fail when fewer packets were queued than expected
+#      BENCH_PROFILE=1  run Fiwu under cProfile and print where its time goes (slower; result
+#                       name gets "_profiled", so it isn't compared with normal runs)
 set -e
 export LC_ALL=C   # "." decimals for printf/awk/sort regardless of the machine's locale
 
@@ -174,7 +175,7 @@ loss_pct() { awk "BEGIN {if ($2 > 0) printf \"%.1f\", 100 - ($1 / $2) * 100; els
 echo "--- WARMUP ---"
 stop_fiwu
 measure_conn_rate >/dev/null
-measure_throughput >/dev/null
+iperf3 -c "$SERVER_IP" -p "$IPERF_PORT" -t "$IPERF_TIME" >/dev/null 2>&1 || true
 
 echo "--- PHASE A: baseline (Fiwu stopped) ---"
 stop_fiwu
@@ -185,8 +186,11 @@ echo "new connections/s: $CONN_BASE   bulk: $BULK_BASE Mbps"
 
 echo "--- PHASE B: active (Fiwu running from ./src) ---"
 stop_fiwu
-env PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" ${FIWU_EBPF:+FIWU_EBPF=$FIWU_EBPF} \
-    python3 -m fiwu.fiwu >/tmp/fiwu_run.log 2>&1 &
+PROFILE_OUT=/tmp/fiwu_profile.out
+FIWU_CMD=(python3 -m fiwu.fiwu)
+[ "${BENCH_PROFILE:-0}" = 1 ] && FIWU_CMD=(python3 -m cProfile -o "$PROFILE_OUT" -m fiwu.fiwu)
+env PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
+    "${FIWU_CMD[@]}" >/tmp/fiwu_run.log 2>&1 &
 FIWU_PID=$!
 fiwu_attached() { grep -q . "$QUEUE_FILE" 2>/dev/null && iptables -S OUTPUT | grep -q NFQUEUE; }
 for _ in $(seq 1 20); do   # wait up to 10s for the daemon to bind NFQUEUE and install its rules
@@ -196,14 +200,10 @@ done
 fiwu_attached || { echo "Error: Fiwu did not attach NFQUEUE:" >&2; head -n 40 /tmp/fiwu_run.log >&2; exit 1; }
 sleep 0.2
 
+# Fiwu logs which owner lookup it uses (eBPF or netlink, with the reason); recorded as "ebpf"
+grep -m1 "Fiwu is using:" /tmp/fiwu_run.log 2>/dev/null || echo "Fiwu is using: not logged (netlink-only build)"
 EBPF_ACTIVE=false
-grep -q "eBPF TCP tracker compiled and loaded successfully" /tmp/fiwu_run.log 2>/dev/null && EBPF_ACTIVE=true
-if [ "${FIWU_EBPF:-}" = 1 ] && [ "$EBPF_ACTIVE" != true ]; then
-    echo "Error: FIWU_EBPF=1 was requested, but eBPF did not load:" >&2; head -n 40 /tmp/fiwu_run.log >&2; exit 1
-fi
-if [ "${FIWU_EBPF:-}" = 0 ] && [ "$EBPF_ACTIVE" = true ]; then
-    echo "Error: FIWU_EBPF=0 was requested, but eBPF was still active." >&2; exit 1
-fi
+grep -q "Fiwu is using: eBPF" /tmp/fiwu_run.log 2>/dev/null && EBPF_ACTIVE=true
 
 Q0=$(queue_counter); DROPS0=$(queue_drops)
 CONN_ACTIVE=$(measure_conn_rate)
@@ -215,6 +215,32 @@ Q2=$(queue_counter); DROPS2=$(queue_drops)
 echo "new connections/s: $CONN_ACTIVE   bulk: $BULK_ACTIVE Mbps"
 
 kill -0 "$FIWU_PID" 2>/dev/null || { echo "Error: Fiwu died during the active phase; results are invalid." >&2; exit 1; }
+
+# Connections per process from Fiwu's log.
+#"Unknown" = owner lookup missed.
+PER_PROCESS=$(awk -F'Process: | [|] Dest:' '/Process:/ {
+        n = 1; if (match($0, /\(\+[0-9]+ similar\)/)) n += substr($0, RSTART + 2) + 0; c[$2] += n }
+    END {for (p in c) print c[p], p}' /tmp/fiwu_run.log | sort -rn)
+echo "Connections per process (Fiwu log):"
+echo "$PER_PROCESS" | head -5
+UNKNOWN=$(echo "$PER_PROCESS" | awk '$2 == "Unknown" {print $1}'); UNKNOWN=${UNKNOWN:-0}
+[ "$UNKNOWN" -eq 0 ] || echo "WARNING: $UNKNOWN connections with unknown owner" >&2
+
+# Profile: written when Fiwu exits, so stop it first. Covers the packet thread (main thread)
+# only; time other threads (logging, maintenance) hold the GIL shows up as slower calls.
+if [ "${BENCH_PROFILE:-0}" = 1 ]; then
+    kill "$FIWU_PID" 2>/dev/null || true
+    wait "$FIWU_PID" 2>/dev/null || true
+    FIWU_PID=""
+    python3 - "$PROFILE_OUT" <<'PY' || echo "WARNING: no profile written" >&2
+import pstats, sys
+stats = pstats.Stats(sys.argv[1]).strip_dirs()
+print("--- PROFILE: own time per function (where the time is spent) ---")
+stats.sort_stats("tottime").print_stats(15)
+print("--- PROFILE: time including callees (which step is expensive) ---")
+stats.sort_stats("cumulative").print_stats(15)
+PY
+fi
 Q_CONN=$((Q1 - Q0)); Q_BULK=$((Q2 - Q1)); Q_DROPPED=$((DROPS2 - DROPS0))
 # Each request is a new connection, so each must queue >= 1 packet; fewer means Fiwu failed open.
 Q_EXPECT=$(calc "%d" "$CONN_ACTIVE * $WRK_TIME * 0.9")
@@ -238,7 +264,8 @@ BULK_LOSS=$(loss_pct "$BULK_ACTIVE" "$BULK_BASE")
 awk "BEGIN {exit !($BULK_LOSS < -10)}" && echo "WARNING: bulk loss < -10%: noisy baseline, don't trust it." >&2
 
 TAG=${OS_TAG#lxc:}; TAG=${TAG:-local}
-if [ -n "${BENCH_LABEL:-}" ]; then TAG="${TAG}_${BENCH_LABEL}"; elif [ -n "${FIWU_EBPF:-}" ]; then TAG="${TAG}_ebpf${FIWU_EBPF}"; fi
+[ -n "${BENCH_LABEL:-}" ] && TAG="${TAG}_${BENCH_LABEL}"
+[ "${BENCH_PROFILE:-0}" = 1 ] && TAG="${TAG}_profiled"
 OUT_FILE="benchmark_results_${TAG}.json"
 # One top-level key per run, so the CI bundle job can merge files without losing anything.
 jq -n --arg tag "$TAG" --arg sha "${CI_COMMIT_SHORT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}" \
@@ -248,13 +275,14 @@ jq -n --arg tag "$TAG" --arg sha "${CI_COMMIT_SHORT_SHA:-$(git rev-parse --short
     --argjson bb "$BULK_BASE" --argjson ba "$BULK_ACTIVE" --argjson bl "$BULK_LOSS" \
     --argjson ppc "$PKTS_PER_CONN" --argjson qb "$Q_BULK" --argjson qd "$Q_DROPPED" \
     --argjson ebpf "$EBPF_ACTIVE" --argjson inspected "$ALL_INSPECTED" --arg werr "${WRK_ERR:-none}" \
+    --argjson unk "$UNKNOWN" \
     '{($tag): {
         commit: $sha, kernel: $kernel, rate_cap: $rate,
         conn_per_s:  {baseline: ($cb | round), fiwu: ($ca | round), loss_pct: $cl},
         ms_per_conn: {baseline: $mb, fiwu: $ma, added: $madd},
         bulk_mbps:   {baseline: ($bb | round), fiwu: ($ba | round), loss_pct: $bl},
         packets:     {per_conn: $ppc, bulk: $qb, lost: $qd},
-        ebpf: $ebpf, all_inspected: $inspected, wrk_errors: $werr}}' > "$OUT_FILE"
+        ebpf: $ebpf, all_inspected: $inspected, unknown_owner: $unk, wrk_errors: $werr}}' > "$OUT_FILE"
 
 echo
 echo "=============================== RESULTS ($OUT_FILE) ==============================="

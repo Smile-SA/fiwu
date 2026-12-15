@@ -9,6 +9,7 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 # Create rpmbuild topdir inside fedora/ to avoid touching /root
 RPMTOP="$SCRIPT_DIR/.rpmbuild"
+rm -rf "$RPMTOP/RPMS"   # only this build's RPMs, for install.sh to install
 mkdir -p "$RPMTOP"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
 
 # Copy spec into SPECS (use local copy if present)
@@ -44,7 +45,7 @@ cp "$REPO_ROOT/debian/fiwu-toggle.sudoers" "$RPMTOP/SOURCES/fiwu-toggle.sudoers"
 # Build RPM using local topdir and local spec.
 rpmbuild -ba --define "_topdir $RPMTOP" "$RPMTOP/SPECS/fiwu.spec"
 
-# Install all resulting RPMs (main package + any subpackages, e.g. -devel).
+# Resulting RPMs (main package + any subpackages); install.sh installs them with dnf.
 shopt -s nullglob
 RPM_FILES=("$RPMTOP"/RPMS/*/*.rpm)
 shopt -u nullglob
@@ -53,8 +54,6 @@ if [ "${#RPM_FILES[@]}" -eq 0 ]; then
     echo "RPM build failed or no RPM produced." >&2
     exit 1
 fi
-
-dnf install -y "${RPM_FILES[@]}"
 
 if [ -n "$ART_DIR" ]; then
     mkdir -p "$ART_DIR"

@@ -23,7 +23,7 @@ from fiwu.logger_config import logger
 INET_DIAG_NOCOOKIE = 0xFFFFFFFFFFFFFFFF
 
 OWNER_CACHE_TTL = 1.0    # seconds a flow's owner (or miss) is trusted before asking the kernel again
-OWNER_CACHE_MAX = 4096   # prune expired entries beyond this many flows
+OWNER_CACHE_MAX = 4096   # at most this many flows cached; the oldest is dropped first
 
 PROMPT_TTL = 30.0        # seconds without a packet before a waiting popup is dropped
 
@@ -31,20 +31,21 @@ RESOLVER_UID = next((u.pw_uid for u in pwd.getpwall() if u.pw_name == "systemd-r
 
 _diag_error_logged = False
 _destroy_error_logged = False
+_conntrack_error_logged = False
 
 _recent_pids = []  # pids that recently owned a socket; checked first
 
 
 def _diag_req(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: int) -> inet_diag_req:
-    """sock_diag request addressing one exact IPv4 socket."""
+    """sock_diag request addressing one exact socket."""
     msg = inet_diag_req()
-    msg['sdiag_family'] = socket.AF_INET
+    msg['sdiag_family'] = socket.AF_INET6 if ":" in dst_ip else socket.AF_INET
     msg['sdiag_protocol'] = proto
     msg['idiag_states'] = SS_ALL
     msg['idiag_sport'] = src_port
     msg['idiag_dport'] = dst_port
-    msg['idiag_src'] = _ipv4_words(src_ip)
-    msg['idiag_dst'] = _ipv4_words(dst_ip)
+    msg['idiag_src'] = _ip_words(src_ip)
+    msg['idiag_dst'] = _ip_words(dst_ip)
     msg['idiag_cookie'] = INET_DIAG_NOCOOKIE
     return msg
 
@@ -74,9 +75,10 @@ def _sock_inode(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_port: i
     return 0
 
 
-def _ipv4_words(ip: str) -> tuple[int, int, int, int]:
-    """IPv4 string -> sock_diag address field (4 big-endian u32 words, sized for IPv6)."""
-    return (struct.unpack('!I', socket.inet_aton(ip))[0], 0, 0, 0)
+def _ip_words(ip: str) -> tuple[int, int, int, int]:
+    """IP string -> sock_diag address field (4 big-endian u32 words; IPv4 fills the first)."""
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    return struct.unpack("!4I", socket.inet_pton(family, ip).ljust(16, b"\0"))
 
 
 def _pid_owns(pid: int, target: str) -> bool:
@@ -124,8 +126,8 @@ def is_exempt(src_ip: str, src_port: int, dst_ip: str, dst_port: int, uid: int) 
     return dhcp or resolver or loopback
 
 
-def list_connections() -> list[tuple[int, str, int, str, int, int]]:
-    """Open outgoing IPv4 TCP/UDP connections: (proto, src_ip, src_port, dst_ip, dst_port, inode).
+def list_connections(ipv6: bool = False) -> list[tuple[int, str, int, str, int, int]]:
+    """Open outgoing IPv4 (and, if asked, IPv6) TCP/UDP connections: (proto, src_ip, src_port, dst_ip, dst_port, inode).
 
     One sock_diag dump per protocol. Skips listening and owner-less (TIME_WAIT) sockets,
     unconnected UDP sockets, and inbound TCP connections (local port is a listening port).
@@ -133,9 +135,10 @@ def list_connections() -> list[tuple[int, str, int, str, int, int]]:
     conns, listening = [], set()
     try:
         with DiagSocket() as diag:
-            for proto in (socket.IPPROTO_TCP, socket.IPPROTO_UDP):
+            families = (socket.AF_INET, socket.AF_INET6) if ipv6 else (socket.AF_INET,)
+            for family, proto in [(f, p) for f in families for p in (socket.IPPROTO_TCP, socket.IPPROTO_UDP)]:
                 msg = inet_diag_req()
-                msg['sdiag_family'] = socket.AF_INET
+                msg['sdiag_family'] = family
                 msg['sdiag_protocol'] = proto
                 msg['idiag_states'] = SS_ALL
                 for r in diag.nlm_request(msg, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP):
@@ -200,6 +203,106 @@ def destroy_connection(proto: int, src_ip: str, src_port: int, dst_ip: str, dst_
         _destroy_error_logged = True
     return False
 
+# Unconnected UDP sockets (sendto) have no peer, so list_connections skips them and they
+# can't be destroyed per destination. Once a peer replies, conntrack marks that flow
+# ESTABLISHED and its datagrams bypass NFQUEUE.
+# Deleting the conntrack entry makes the next datagram NEW, so process_packet judges it.
+
+def unconnected_udp_sockets() -> dict[int, tuple[str, int, int]]:
+    """Local UDP sockets with no fixed peer: local port -> (bound IP, inode, uid)."""
+    socks = {}
+    try:
+        with DiagSocket() as diag:
+            msg = inet_diag_req()
+            msg['sdiag_family'] = socket.AF_INET
+            msg['sdiag_protocol'] = socket.IPPROTO_UDP
+            msg['idiag_states'] = SS_ALL
+            for r in diag.nlm_request(msg, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP):
+                if (r['header']['type'] == SOCK_DIAG_BY_FAMILY
+                        and r['idiag_inode'] and not r['idiag_dport']):
+                    socks.setdefault(r['idiag_sport'], (r['idiag_src'], r['idiag_inode'], r['idiag_uid']))
+    except Exception as e:
+        logger.warning(f"sock_diag dump failed, unconnected UDP flows were not re-checked: {e}")
+    return socks
+
+
+def _conntrack_failed(e: Exception) -> None:
+    """Log once: no nf_conntrack_netlink, or a pyroute2 without Conntrack."""
+    global _conntrack_error_logged
+    if not _conntrack_error_logged:
+        logger.warning(f"conntrack access failed; blocked unconnected UDP flows continue "
+                       f"until they idle out (30-180 s): {e}")
+        _conntrack_error_logged = True
+
+
+def _conntrack_api():
+    """(Conntrack, NFCTAttrTuple) from the distro's pyroute2.
+
+    Not taken from the top-level package: 0.7.2 (Debian 12) doesn't export Conntrack there,
+    and 0.6.x (Ubuntu 22.04) keeps it in its pr2modules split package.
+    """
+    try:
+        from pyroute2.conntrack import Conntrack
+        from pyroute2.netlink.nfnetlink.nfctsocket import NFCTAttrTuple
+    except ImportError:
+        from pr2modules.conntrack import Conntrack
+        from pr2modules.netlink.nfnetlink.nfctsocket import NFCTAttrTuple
+    return Conntrack, NFCTAttrTuple
+
+
+def udp_flows_from(socks: dict[int, tuple[str, int, int]]) -> list[tuple[str, int, str, int, int]]:
+    """Conntrack UDP flows sent by these sockets: (src_ip, src_port, dst_ip, dst_port, inode).
+
+    Source must be an address of this host, so flows forwarded for containers/VMs that
+    happen to use the same source port are never touched.
+    """
+    if not socks:
+        return []
+    try:
+        from pyroute2 import IPRoute
+        Conntrack, _ = _conntrack_api()
+        with IPRoute() as ipr:
+            local = {a.get_attr('IFA_LOCAL') or a.get_attr('IFA_ADDRESS')
+                     for a in ipr.get_addr(family=socket.AF_INET)}
+        flows = []
+        ct = Conntrack()
+        try:
+            for entry in ct.dump_entries():  # unfiltered: kernel-side tuple filters need 5.8+
+                t = entry.tuple_orig
+                if t.proto != socket.IPPROTO_UDP or t.saddr not in local:
+                    continue
+                sock = socks.get(t.sport)
+                if (sock and sock[0] in ("0.0.0.0", t.saddr)
+                        and not is_exempt(t.saddr, t.sport, t.daddr, t.dport, sock[2])):
+                    flows.append((t.saddr, t.sport, t.daddr, t.dport, sock[1]))
+        finally:
+            ct.close()
+        return flows
+    except Exception as e:
+        _conntrack_failed(e)
+        return []
+
+
+def forget_udp_flow(src_ip: str, src_port: int, dst_ip: str, dst_port: int) -> bool:
+    """Delete one UDP conntrack entry, as `conntrack -D` does; the socket stays open.
+
+    True if the kernel deleted it (ENOENT: it already idled out).
+    """
+    try:
+        Conntrack, NFCTAttrTuple = _conntrack_api()
+        ct = Conntrack()
+        try:
+            ct.entry('del', tuple_orig=NFCTAttrTuple(
+                saddr=src_ip, daddr=dst_ip, proto=socket.IPPROTO_UDP,
+                sport=src_port, dport=dst_port))
+        finally:
+            ct.close()
+        return True
+    except Exception as e:
+        if getattr(e, 'code', None) != errno.ENOENT:
+            _conntrack_failed(e)
+        return False
+
 
 class StateStore:
     """Manages persistent configuration and transient state for the firewall.
@@ -208,8 +311,9 @@ class StateStore:
     Thread-safe via internal locking mechanisms.
     """
 
-    def __init__(self, config_path: str):
+    def __init__(self, config_path: str, tcp_tracker=None):
         self.config_path = config_path
+        self.tcp_tracker = tcp_tracker  # ebpf_tracker.TcpTracker, or None for netlink only
         self._data_lock = threading.Lock()
         self._ui_lock = threading.Lock()
         self._prompt_added = threading.Condition(self._data_lock)
@@ -243,15 +347,20 @@ class StateStore:
             return hit[0]
 
         try:
-            name = lookup_owner(proto, src_ip, src_port, dst_ip, dst_port) or "Unknown"
+            name = None
+            if proto == socket.IPPROTO_TCP and self.tcp_tracker:  # recorded in-kernel at connect()
+                name = self.tcp_tracker.lookup(src_ip, src_port, dst_ip, dst_port)
+            name = name or lookup_owner(proto, src_ip, src_port, dst_ip, dst_port) or "Unknown"
         except Exception as e:
             logger.error(f"Unexpected error resolving owner of source port {src_port}: {e}")
             name = "Unknown"
 
         with self._data_lock:
-            if len(self._owner_cache) > OWNER_CACHE_MAX:
-                self._owner_cache = {k: v for k, v in self._owner_cache.items() if v[1] > now}
-            self._owner_cache[key] = (name, now + OWNER_CACHE_TTL)
+            cache = self._owner_cache
+            cache.pop(key, None)  # re-insert at the end: oldest entries stay first
+            cache[key] = (name, now + OWNER_CACHE_TTL)
+            while len(cache) > OWNER_CACHE_MAX:  # full: drop the oldest, O(1) per packet
+                del cache[next(iter(cache))]
         return name
 
     # --- Config Management ---

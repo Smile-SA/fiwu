@@ -452,6 +452,117 @@ port_egress() {
 }
 for port in "${!PORT_HOSTS[@]}"; do port_egress $port; done
 
+# ── Live block ────────────────────────────────────────────────────────────────
+# Not an OSI layer: checks that a rule change reaches flows that are already open.
+# Fiwu only queues a flow's first packet, so after a config change the watcher
+# (≤ 1 s + audit) must stop the rest. Runs last: it rewrites the config, then restores it.
+layer "Live block" "an open flow must stop once its app is blocked"
+LIVE_CONFIG=/etc/fiwu/config.json
+LIVE_NS=fiwu_live LIVE_IP=10.231.77.2  # servers run in a network namespace: loopback is not filtered
+
+live_rule() {  # live_rule <process> <allowed|blocked>
+    printf '{"gui": "dev", "default": "allow", "%s": "%s"}\n' "$1" "$2" > "$LIVE_CONFIG"
+}
+
+# TCP: the audit closes the socket (sock_diag destroy, as `ss -K`)
+live_tcp() {
+    local port=18080 srv cli waited=0
+    live_rule curl allowed
+    # Slow server (1 KB / 0.1 s), so curl's receive buffer stays empty and it sees
+    # the cut at once (a rate-limited client would first drain its buffered data)
+    ip netns exec "$LIVE_NS" python3 -c '
+import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("", int(sys.argv[1]))); s.listen(); c, _ = s.accept()
+c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+while True:
+    c.sendall(b"x" * 1024); time.sleep(0.1)
+' "$port" >/dev/null 2>&1 & srv=$!
+    sleep 2
+    curl -s -o /dev/null "http://$LIVE_IP:$port/" & cli=$!
+    sleep 2
+
+    if ! kill -0 "$cli" 2>/dev/null; then
+        fail "TCP: curl download → $LIVE_IP:$port ${RED}did not start${NC}"
+    else
+        live_rule curl blocked
+        while kill -0 "$cli" 2>/dev/null && [ "$waited" -lt 50 ]; do
+            sleep 0.1; waited=$((waited + 1))
+        done
+        if kill -0 "$cli" 2>/dev/null; then
+            fail "TCP: curl ${RED}still connected 5 s after being blocked${NC}"
+        else
+            ok "TCP: curl cut $((waited / 10)).$((waited % 10)) s after being blocked"
+        fi
+    fi
+    kill "$cli" "$srv" 2>/dev/null; wait "$cli" "$srv" 2>/dev/null
+}
+
+# UDP, unconnected socket (sendto, as DNS resolvers/games/VoIP do): no peer, so the
+# audit can't close it per destination; the flow lives on in conntrack (30-180 s).
+live_udp() {
+    local port=18081 rcv snd waited=0 started
+    started=$(mktemp)
+    live_rule udp-sender allowed
+    # Receiver: answers every datagram (as a DNS/game/VoIP server would
+    ip netns exec "$LIVE_NS" python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("", int(sys.argv[1])))
+_, peer = s.recvfrom(64); s.sendto(b"y", peer); print("started", flush=True); s.settimeout(1)
+try:
+    while True:
+        _, peer = s.recvfrom(64); s.sendto(b"y", peer)
+except socket.timeout:
+    pass
+' "$port" >"$started" 2>/dev/null & rcv=$!
+    sleep 1
+    # Sender: one datagram / 0.1 s via sendto; named udp-sender so the rule hits only it
+    python3 -c '
+import ctypes, socket, sys, time
+ctypes.CDLL(None).prctl(15, b"udp-sender", 0, 0, 0)  # PR_SET_NAME -> /proc/<pid>/comm
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+while True:
+    try: s.sendto(b"x", (sys.argv[2], int(sys.argv[1])))
+    except OSError: pass  # EPERM once Fiwu drops it
+    time.sleep(0.1)
+' "$port" "$LIVE_IP" >/dev/null 2>&1 & snd=$!
+    sleep 2
+
+    if ! [ -s "$started" ] || ! kill -0 "$rcv" 2>/dev/null; then
+        fail "UDP: udp-sender (sendto) → $LIVE_IP:$port ${RED}datagrams did not arrive${NC}"
+    else
+        live_rule udp-sender blocked
+        # 6 s: 5 s budget, as TCP, plus the receiver's 1 s of silence
+        while kill -0 "$rcv" 2>/dev/null && [ "$waited" -lt 60 ]; do
+            sleep 0.1; waited=$((waited + 1))
+        done
+        if kill -0 "$rcv" 2>/dev/null; then
+            fail "UDP: udp-sender (sendto) ${RED}still delivering 5 s after being blocked${NC}"
+        else
+            waited=$(( waited > 10 ? waited - 10 : 0 ))
+            ok "UDP: udp-sender (sendto) stopped $((waited / 10)).$((waited % 10)) s after being blocked"
+        fi
+    fi
+    kill "$snd" "$rcv" 2>/dev/null; wait "$snd" "$rcv" 2>/dev/null
+    rm -f "$started"
+}
+
+if ! $CFG || [ ! -w "$LIVE_CONFIG" ]; then
+    skip "Live block ${DIM}(skipped: no writable $LIVE_CONFIG)${NC}"
+elif ! has python3 || ! has curl; then
+    skip "Live block ${DIM}(skipped: python3 or curl missing)${NC}"
+else
+    LIVE_SAVED=$(mktemp); cp "$LIVE_CONFIG" "$LIVE_SAVED"
+    ip netns add "$LIVE_NS"; ip link add fiwu_l0 type veth peer name fiwu_l1 netns "$LIVE_NS"
+    has nmcli && nmcli device set fiwu_l0 managed no 2>/dev/null
+    ip addr add 10.231.77.1/30 dev fiwu_l0; ip link set fiwu_l0 up
+    ip -n "$LIVE_NS" addr add "$LIVE_IP/30" dev fiwu_l1; ip -n "$LIVE_NS" link set fiwu_l1 up
+    live_tcp
+    live_udp
+    ip netns delete "$LIVE_NS"
+    cp "$LIVE_SAVED" "$LIVE_CONFIG"; rm -f "$LIVE_SAVED"
+fi
+
 # ── Summary ───────────────────────────────────────────────────────────────────
 # Return the number of failed probes so CI marks the job failed, while preserving
 # the complete per-layer report in the job log.
@@ -469,7 +580,7 @@ summary() {
     echo -e "\n  ══════════════════════════════════════════"
     echo -e "  ${GREEN}✓ $OK passed${NC}  ${RED}✗ $FAIL failed${NC}  ${YELLOW}⏸ $SKIP skipped${NC}"
     echo -e "\n  Coverage: $(bar 30 $pct)  ${BOLD}${pct}%${NC}\n"
-    local layers=("L3" "L4" "L4+" "L7/DNS" "L7/App" "L7/Remote" "L7/Mail" "L7/Transfer" "L7/Messaging" "L7/Database" "L7/Infra" "L7/VPN" "L3/Ports")
+    local layers=("L3" "L4" "L4+" "L7/DNS" "L7/App" "L7/Remote" "L7/Mail" "L7/Transfer" "L7/Messaging" "L7/Database" "L7/Infra" "L7/VPN" "L3/Ports" "Live block")
     for l in "${layers[@]}"; do
         local lo=${L_OK[$l]:-0} lf=${L_FAIL[$l]:-0} ls=${L_SKIP[$l]:-0}
         local lt=$(( lo + lf )) lp=0

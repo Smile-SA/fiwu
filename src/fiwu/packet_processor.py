@@ -1,11 +1,11 @@
 import socket
 import struct
 import threading
-import subprocess
 import time
 
 from fiwu.logger_config import logger
-from fiwu.state_store import StateStore, list_connections, socket_owners, destroy_connection
+from fiwu.state_store import (StateStore, list_connections, socket_owners, destroy_connection,
+                              unconnected_udp_sockets, udp_flows_from, forget_udp_flow)
 from fiwu.gui.dialogs import ask_user_gui
 
 # Internal processes that get ignored
@@ -16,6 +16,10 @@ IP_FRAG_OFFSET_MASK = 0x1FFF
 
 POPUP_RETRY_DELAY = 5.0  # seconds before asking again after a popup failed to open
 
+# Identical verdict lines are logged at most once per window;
+LOG_REPEAT_WINDOW = 1.0  # seconds
+LOG_KEYS_MAX = 4096
+
 def kill_active_connections(service_name: str, dst_ip: str | None = None) -> None:
     """Immediately close active connections for a specific service.
     
@@ -23,31 +27,14 @@ def kill_active_connections(service_name: str, dst_ip: str | None = None) -> Non
     Otherwise, closes all connections for the process.
     """
     try:
-        # Query current active sockets
-        result = subprocess.run(["ss", "-tupn"], capture_output=True, text=True)
-        
-        for line in result.stdout.splitlines():
-            # Filter lines belonging to the target service
-            if f'("{service_name}"' not in line:
-                continue
-                
-            cols = line.split()
-            local_addr = cols[4]
-            peer_addr = cols[5]
-            if peer_addr.endswith(":67"):  # DHCP is never blocked
-                continue
-
-            # If specific destination IP is required, filter by it
-            if dst_ip:
-                peer_ip = peer_addr.rsplit(":", 1)[0]
-                if peer_ip != dst_ip:
-                    continue
-
-            # Kill the socket immediately
-            subprocess.run(
-                ["ss", "-K", f"src {local_addr}", f"dst {peer_addr}"], 
-                stderr=subprocess.DEVNULL
-            )
+        conns, udp_flows = list_connections(ipv6=dst_ip is None), udp_flows_from(unconnected_udp_sockets())
+        owners = socket_owners()
+        for proto, src_ip, src_port, peer_ip, peer_port, inode in conns:
+            if owners.get(inode) == service_name and dst_ip in (None, peer_ip):
+                destroy_connection(proto, src_ip, src_port, peer_ip, peer_port)
+        for src_ip, src_port, peer_ip, peer_port, inode in udp_flows:
+            if owners.get(inode) == service_name and dst_ip in (None, peer_ip):
+                forget_udp_flow(src_ip, src_port, peer_ip, peer_port)
         logger.info(f"Connections for {service_name} {'to ' + dst_ip if dst_ip else ''} cut immediately.")
     except Exception as e:
         logger.debug(f"Error cutting active connections for {service_name}: {e}")
@@ -69,8 +56,26 @@ class PacketProcessor:
         self.dev_mode = dev_mode
         self.force_zenity = force_zenity
         self.force_tk = force_tk
+        self._log_until = {}  # verdict line -> (log again after, similar lines skipped)
         if not dev_mode:
             threading.Thread(target=self._prompt_worker, daemon=True).start()
+
+    def _log_verdict(self, action: str, service_name: str, dst_ip: str,
+                     port: int | None, protocol: str) -> None:
+        """Log one verdict line; an identical line at most once per LOG_REPEAT_WINDOW.
+        The next line logged reports how many were skipped: "... | Proto: TCP (+523 similar)"."""
+        key = (action, service_name, dst_ip, port, protocol)
+        now = time.monotonic()
+        until, skipped = self._log_until.get(key, (0.0, 0))
+        if now < until:
+            self._log_until[key] = (until, skipped + 1)
+            return
+        if len(self._log_until) >= LOG_KEYS_MAX:
+            self._log_until.clear()
+        self._log_until[key] = (now + LOG_REPEAT_WINDOW, 0)
+        similar = f" (+{skipped} similar)" if skipped else ""
+        logger.info(f"{'[OK]' if action == 'ACCEPT' else '[!!!] BLOCKED'} | Process: {service_name} "
+                    f"| Dest: {dst_ip}:{port} | Proto: {protocol}{similar}")
 
     def handle_new_service_async(
         self, 
@@ -107,7 +112,7 @@ class PacketProcessor:
                 ):
                     return
 
-                logger.info(f"\n[?] POPUP IN PROGRESS : {service_name} -> {dst_ip}")
+                logger.info(f"[?] POPUP IN PROGRESS : {service_name} -> {dst_ip}")
                 
                 # Launch GUI dialog
                 return_code = ask_user_gui(
@@ -182,10 +187,12 @@ class PacketProcessor:
             - blocked connections are closed
             - those of a service without a rule get the same popup as a new connection
             - sockets without a known owner are left alone, as Unknown packets are accepted
+            - blocked flows of unconnected UDP sockets lose their conntrack entry instead
         """
         config = self.state_store.get_config()
         conns = list_connections()
-        owners = socket_owners() if conns else {}
+        udp_flows = udp_flows_from(unconnected_udp_sockets())
+        owners = socket_owners() if conns or udp_flows else {}
         for proto, src_ip, src_port, dst_ip, dst_port, inode in conns:
             service_name = owners.get(inode)
             if not service_name or service_name in INTERNAL_PROCESSES:
@@ -202,6 +209,17 @@ class PacketProcessor:
             if action == "DROP" and destroy_connection(proto, src_ip, src_port, dst_ip, dst_port):
                 protocol = "TCP" if proto == socket.IPPROTO_TCP else "UDP"
                 logger.info(f"[!!!] CUT | Process: {service_name} | Dest: {dst_ip}:{dst_port} | Proto: {protocol}")
+
+        # Unconnected UDP: only DROP forgets a flow. Rule-less flows get no popup.
+        for src_ip, src_port, dst_ip, dst_port, inode in udp_flows:
+            service_name = owners.get(inode)
+            if not service_name or service_name in INTERNAL_PROCESSES:
+                continue
+            action = self.state_store.match_rule(service_name, dst_ip, config)
+            if action is None and self.dev_mode:
+                action = "ACCEPT" if config.get("default", "allow").lower() == "allow" else "DROP"
+            if action == "DROP" and forget_udp_flow(src_ip, src_port, dst_ip, dst_port):
+                logger.info(f"[!!!] CUT | Process: {service_name} | Dest: {dst_ip}:{dst_port} | Proto: UDP")
 
     def process_packet(self, packet: object) -> None:
         """Main entry point for processing network packets.
@@ -275,7 +293,7 @@ class PacketProcessor:
                 # Default to allowing unknown internal processes, blocking external ones
                 action = "ACCEPT" if service_name == "Unknown" else "DROP"
 
-        logger.info(f"{'[OK]' if action == 'ACCEPT' else '[!!!] BLOCKED'} | Process: {service_name} | Dest: {dst_ip}:{port} | Proto: {protocol}")
+        self._log_verdict(action, service_name, dst_ip, port, protocol)
 
         # Apply Action
         if action == "DROP":
