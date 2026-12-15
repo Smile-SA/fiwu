@@ -5,7 +5,6 @@
 # status, configuration reading, and GUI backend toggles.
 # ==============================================================================
 
-set -e
 # --- Helper Functions ---
 # Print a success message with a checkmark.
 ok() {
@@ -44,8 +43,10 @@ fi
 
 # 2. Check Daemon Status
 echo -e "\n$ fiwu -s"
-OUTPUT=$(fiwu -s 2>&1); CODE=$?
-if [ $CODE -eq 0 ]; then
+OUTPUT=$(fiwu -s 2>&1)
+if [ ! -d /run/systemd/system ]; then
+    echo "  ⏸  skipped: no systemd here"
+elif echo "$OUTPUT" | grep -q "Loaded: loaded"; then  # fiwu -s always exits 0
     ok "$(summarize_status "$OUTPUT")"
 else
     fail "$OUTPUT"
@@ -73,5 +74,26 @@ for MODE in tkinter zenity; do
         fail "Failed to update GUI setting to $MODE (Output: $OUTPUT)"
     fi
 done
+
+# 5. Test the Control Socket: GNOME and the CLI control rules through this.
+if [ ! -S /run/fiwu/control.sock ] || [ $EUID -ne 0 ]; then
+    echo -e "\n  ⏸  fiwu --control (skipped: needs root and a running Fiwu)"
+else
+    BEFORE=$(cat "$CONFIG_FILE")
+
+    echo -e "\n$ fiwu --control put"
+    OUTPUT=$(echo "$BEFORE" | jq '.["cli-test"] = "blocked"' | fiwu --control put 2>&1); CODE=$?
+    grep -q cli-test "$CONFIG_FILE" && [ $CODE -eq 0 ] || fail "Rule not saved (Output: $OUTPUT)"
+    OUTPUT=$(echo "$BEFORE" | fiwu --control put 2>&1) && ! grep -q cli-test "$CONFIG_FILE" || fail "Rule not removed (Output: $OUTPUT)"
+    ok "Rule added, then removed"
+
+    BEFORE=$(cat "$CONFIG_FILE")
+    OUTPUT=$(echo '{broken' | fiwu --control put 2>&1)
+    echo "$OUTPUT" | grep -q "invalid config" && [ "$(cat "$CONFIG_FILE")" = "$BEFORE" ] \
+        && ok "Invalid JSON refused: $OUTPUT" || fail "Invalid JSON not refused (Output: $OUTPUT)"
+    OUTPUT=$(echo '{}' | sudo -u nobody fiwu --control put 2>&1)
+    echo "$OUTPUT" | grep -q "only root, admins" && [ "$(cat "$CONFIG_FILE")" = "$BEFORE" ] \
+        && ok "User nobody refused: $OUTPUT" || fail "User nobody not refused (Output: $OUTPUT)"
+fi
 
 echo -e "\n\033[0;32mAll CLI tests passed.\033[0m"

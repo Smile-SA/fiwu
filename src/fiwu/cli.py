@@ -109,7 +109,8 @@ def set_gui(mode: str) -> None:
         sys.exit(f"{CONFIG} not updated: no valid answer from Fiwu on {CONTROL_SOCKET} ({e})")
 
     # "dev" is only read at startup
-    if mode == "dev" and subprocess.run(["systemctl", "is-active", "--quiet", SERVICE]).returncode == 0:
+    if mode == "dev" and subprocess.run(["systemctl", "is-active", "--quiet", SERVICE],
+                                        stderr=subprocess.DEVNULL).returncode == 0:
         subprocess.run(["sudo", "systemctl", "restart", SERVICE], check=False)
 
 def get_logs() -> None:

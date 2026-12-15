@@ -36,12 +36,13 @@ else
     fail "Extension system directory missing: $SYS_EXT_DIR"
 fi
 
-# 2. Verify Required Extension Files
-for file in metadata.json extension.js service.js; do
-    if [ -f "$SYS_EXT_DIR/$file" ]; then
+# 2. Verify Extension Files: all installed, code identical to the repo (packaging rewrites metadata.json and the PNGs)
+for src in "$(dirname "$0")"/../src/fiwu/gui/extension/*; do
+    file=$(basename "$src")
+    if [ -s "$SYS_EXT_DIR/$file" ] && { [[ $file != *.js ]] || [ "$(<"$src")" = "$(<"$SYS_EXT_DIR/$file")" ]; }; then
         ok "Found required extension file: $SYS_EXT_DIR/$file"
     else
-        fail "Missing required extension file: $SYS_EXT_DIR/$file"
+        fail "Missing or different from the repo: $SYS_EXT_DIR/$file"
     fi
 done
 
@@ -71,6 +72,15 @@ if [ -f "$SUDOERS_FILE" ]; then
     fi
 else
     fail "Missing: $SUDOERS_FILE"
+fi
+
+# 5. Validate Sudoers Syntax: sudo ignores a broken file
+if ! command -v visudo >/dev/null; then
+    echo "  ⏸  Sudoers syntax (skipped: visudo missing)"
+elif OUTPUT=$(visudo -cf "$SUDOERS_FILE" 2>&1); then
+    ok "Sudoers drop-in syntax valid"
+else
+    fail "Invalid sudoers drop-in: $OUTPUT"
 fi
 
 # --- Summary ---
